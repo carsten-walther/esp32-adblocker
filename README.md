@@ -51,6 +51,21 @@ Hashes im Flash schlagen Strings im PSRAM praktisch überall.
 - Versorge ihn über eine **stabile USB-Quelle** (Handy-Ladegerät oder der USB-Port des Routers).
   Billige oder wackelige USB-Netzteile können das Funkmodul beim WiFi-Senden in einen Brown-out treiben.
 
+### Aktivitäts-LEDs (optional)
+
+Eine rote und eine grüne LED zeigen die Anfragen in Echtzeit an. Aktiv high, je GPIO →
+Vorwiderstand (ca. 330 Ω) → LED → GND:
+
+- **GPIO 26, rot:** blockierte Anfragen und Anfragen gebannter Clients
+- **GPIO 25, grün:** durchgelassene Anfragen und Antworten aus dem Cache
+
+Jede Anfrage lässt ihre LED 40 ms leuchten (ohne den DNS-Task zu bremsen); im Leerlauf sind
+beide aus, bei viel Verkehr leuchtet die LED fast dauernd. Ratenbegrenzte Anfragen leuchten
+nicht. Beim Einschalten leuchten zur Kontrolle der Verdrahtung kurz nacheinander rot und grün
+(je 250 ms). Pins und Pulsdauer lassen sich über `build_flags` ändern:
+`-DLED_BLOCKED_PIN=26`, `-DLED_ALLOWED_PIN=25`, `-DLED_PULSE_MS=40`. Ein Pin von `-1` schaltet
+die jeweilige LED ab.
+
 ### Größere Listen
 
 Es gibt nichts anzupassen: Die 65.536 Buckets sind fest im Format verankert. Ein Bucket mit
@@ -152,6 +167,28 @@ Gerät mit alter `blocklist.bin` leitet danach alles ohne Blockieren weiter und 
 `data/blocklist.bin` im Projekt stoppt `pio run -t uploadfs` mit einer Fehlermeldung;
 lösche sie, dann wird sie neu gebaut. Hochgeladene oder abgerufene Dateien werden auf Header,
 Größe, Bucket-Tabelle und CRC32 geprüft; alte Dateien werden abgelehnt.
+
+**Namensauflösung beim Abruf:** Der Abruf einer Remote-URL löst Hostnamen über die im Dashboard
+eingestellten Upstream-Resolver auf, nicht über den DHCP-DNS des Routers. Manche Router
+beantworten DNS-Anfragen gar nicht (dann scheiterte der Abruf mit `HTTP -1`). Bei einem Fehler
+zeigt „Last result“ den Grund im Klartext, die serielle Konsole zusätzlich freien Heap und die
+verwendeten DNS-Server.
+
+### Blockliste automatisch veröffentlichen (GitHub Actions)
+
+`.github/workflows/blocklist.yml` baut die Standardliste jeden Montag (und auf Abruf unter
+*Actions → blocklist → Run workflow*) und legt sie als Asset eines laufenden Releases mit dem
+Tag `blocklist` ab. Trage im Dashboard unter *Automatic update* diese URL ein:
+
+```
+https://github.com/<owner>/<repo>/releases/download/blocklist/blocklist.bin
+```
+
+Starte den Workflow beim ersten Mal von Hand, damit die Datei existiert. Der Workflow
+veröffentlicht nur, wenn die Liste v2 ist, mindestens 50.000 Einträge hat und höchstens
+680.000 Bytes groß ist (so viel kann das Dateisystem beim Austausch sicher doppelt halten;
+die Grenze steht im Workflow). GitHub pausiert geplante Workflows nach 60 Tagen ohne Aktivität
+im Repository.
 
 ## Sicherheit
 
@@ -271,6 +308,11 @@ Assistant. Dieselben Endpunkte funktionieren auch von allem anderen, z. B.
   Blockliste füttert ihn weiter.
 - **WiFi-Ausfall:** Bleibt das WiFi 5 Minuten lang weg, startet das Gerät neu (und fällt,
   wenn es sich weiterhin nicht verbinden kann, auf das Setup-Portal zurück).
+  Im Setup-Portal startet ein bereits konfiguriertes Gerät (Zugangsdaten im Speicher oder in
+  `secrets.h`) nach 3 Minuten ohne Benutzer neu und versucht das WiFi erneut; solange ein Gerät
+  mit dem Portal-WLAN verbunden ist, bleibt es im Portal.
+- **Neustart:** *System → Restart* im Dashboard startet das Gerät neu und lädt die Seite
+  danach selbst neu. DNS ist dabei einige Sekunden nicht erreichbar.
 - **OTA-Rollback:** Ein per OTA geflashtes Firmware-Image (Dashboard oder `espota`) bleibt
   *pending*, bis das Gerät 60 s lang WiFi hatte. Stürzt es ab, hängt oder erreicht nie das
   WiFi, kehrt der Bootloader beim nächsten Reset zum vorherigen Image zurück. Per USB
@@ -282,6 +324,10 @@ Assistant. Dieselben Endpunkte funktionieren auch von allem anderen, z. B.
 
 Stelle bei einem Gerät den DNS auf die IP des Geräts ein, oder füge es als **sekundären
 Resolver** hinter Deinem Haupt-DNS hinzu.
+
+Das Dashboard zeigt unter *Network → Use this device as DNS* die IP des Geräts und erklärt,
+wie Du sie im DHCP Deines Routers als DNS einträgst. Behalte dort einen öffentlichen Resolver
+als zweiten Eintrag, damit die Namensauflösung auch bei einem Ausfall des Geräts weiterläuft.
 
 **Upstream-Resolver:** Erlaubte Abfragen gehen standardmäßig an Quad9. Du kannst das im
 Dashboard unter **UPSTREAM DNS** ändern (Presets, beliebige IPv4 oder „DNS des Routers
@@ -331,6 +377,28 @@ Test:
 dig @<device-ip> doubleclick.net   # -> 0.0.0.0  (blockiert)
 dig @<device-ip> github.com        # -> echte IP (weitergeleitet)
 ```
+
+## Entwicklung
+
+- **Dashboard-Quellen:** `src/web/index.html`, `style.css` und `app.js`. Sie werden per
+  `board_build.embed_txtfiles` in die Firmware eingebettet; `main.cpp` setzt beim Ausliefern
+  die Platzhalter `%BRAND%`, `%STYLE%` und `%SCRIPT%` ein, der Browser bekommt ein einziges
+  Dokument. Das Skript prüfst Du mit `node --check src/web/app.js`.
+- **Tests:** `python3 tools/test_build_blocklist.py` (Builder) und
+  `python3 tools/test_blocklist_format.py` (Lookup und Validierung der Firmware, kompiliert
+  `src/blocklist_format.h` mit dem Host-`c++`; wird ohne Compiler übersprungen).
+- **CI:** `.github/workflows/build.yml` führt die Tests aus, baut die Firmware und bricht ab,
+  wenn das Image über 95 % des OTA-Slots liegt (aktuell ca. 87,5 %), damit die Firmware nicht
+  unbemerkt über ihre Partition hinauswächst.
+- **Compiler:** Die Firmware wird ohne C++-Exceptions gebaut (`-fno-exceptions` und
+  verwandte Flags in `platformio.ini`); das spart ca. 56 KB Flash, weil der Code kein
+  `try`/`catch`/`throw` verwendet. LTO (`-flto`) lässt sich mit diesem Arduino-Core nicht
+  linken.
+- **Benchmark:** `python3 tools/dns_bench.py <device-ip> --count 2000 --workers 4` misst
+  Durchsatz und Latenz für blockierte Anfragen (`--cached` und `--allowed` für die anderen
+  Pfade). Das Rate-Limit pro Client (`RATE_QPS`, `RATE_BURST`) verwirft Anfragen darüber;
+  setze die Werte für eine Messung per `build_flags` hoch. Das Skript erzeugt echte Last, nutze
+  es nur gegen Dein eigenes Gerät.
 
 ## Stolperfallen (schmerzhaft gelernt)
 
