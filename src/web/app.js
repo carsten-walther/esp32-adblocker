@@ -95,12 +95,13 @@ function render(s) {
     blwarn.style.display = s.blbad ? 'block' : 'none';
     let on = s.blocking !== false;
     blockstate.dataset.on = on ? '1' : '0';
-    blockdot.textContent = on ? '🛡️' : '⏸️';
+    blockdot.innerHTML = '<svg class=ic><use href=#i-' + (on ? 'shield' : 'pause') + '></use></svg>';
+    blockdot.style.color = on ? 'var(--ok)' : 'var(--warn)';
     blockbar.style.borderColor = on ? '' : '#f0883e';
     blockstate.textContent = on ? 'Blocking active' : (s.resumeIn > 0 ? 'Paused — resumes in ' + s.resumeIn + 's' : 'Paused');
     pausebtn.textContent = on ? 'Pause' : 'Resume';
     pausedur.style.display = on ? '' : 'none';
-    cards(kpi, [['Blocked', fmt(s.blocked), 'b'], ['Allowed', fmt(s.allowed), 'a'], ['Blocklist', fmt(s.domains) + ' domains'], ['Clients', s.clients.length]]);
+    cards(kpi, [['Blocked', fmt(s.blocked), 'b'], ['Allowed', fmt(s.allowed), 'a'], ['Blocklist domains', fmt(s.domains)], ['Clients', s.clients.length]]);
     cards(hlth, [['Cache hits', fmt(s.cachehit)], ['Upstream timeouts', fmt(s.uptimeout)], ['Failovers', fmt(s.failover)], ['Query table full', fmt(s.tablefull)], ['Non-LAN dropped', fmt(s.foreign)], ['Rate-limited', fmt(s.ratelimited)]]);
     cards(dev, [['WiFi', s.rssi + ' dBm'], ['Temp', s.temp + ' °C'], ['Free RAM', Math.round(s.heap / 1024) + ' KB'], ['Uptime', s.uptime]]);
     setHtml(ct, s.clients.sort((a, b) => (b.blocked + b.allowed) - (a.blocked + a.allowed)).map(c =>
