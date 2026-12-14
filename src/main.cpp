@@ -99,6 +99,17 @@ static const int MAX_PENDING_PER_CLIENT = MAX_PENDING / 2;
 #ifndef LOG_DOMAIN_LEN
 #define LOG_DOMAIN_LEN 48            // longer domains are cut
 #endif
+// Activity LEDs (active high, with a series resistor to GND): red = blocked, green = allowed.
+// Each query lights its LED for LED_PULSE_MS. A pin of -1 disables that LED.
+#ifndef LED_BLOCKED_PIN
+#define LED_BLOCKED_PIN 26
+#endif
+#ifndef LED_ALLOWED_PIN
+#define LED_ALLOWED_PIN 25
+#endif
+#ifndef LED_PULSE_MS
+#define LED_PULSE_MS 40
+#endif
 // Dashboard login throttle (per source IP): AUTH_MAX_FAILS wrong logins lock that IP out for AUTH_LOCK_MS.
 static const uint8_t  AUTH_MAX_FAILS = 5;
 static const uint32_t AUTH_LOCK_MS   = 60000;
@@ -577,6 +588,21 @@ static bool pollUpstream() {
   }
   return did;
 }
+// Touched only by the DNS task. offAt is the millis() at which the LED goes dark, 0 = dark.
+static uint32_t ledBlockedOff = 0, ledAllowedOff = 0;
+static void ledPulse(int pin, uint32_t& offAt) {
+  if (pin < 0) return;
+  digitalWrite(pin, HIGH);
+  offAt = (millis() + LED_PULSE_MS) | 1;               // |1: never 0, which means "dark"
+}
+static void ledService(int pin, uint32_t& offAt, uint32_t now) {
+  if (offAt && (int32_t)(now - offAt) >= 0) { digitalWrite(pin, LOW); offAt = 0; }
+}
+static void ledTick() {
+  const uint32_t now = millis();
+  if (LED_BLOCKED_PIN >= 0) ledService(LED_BLOCKED_PIN, ledBlockedOff, now);
+  if (LED_ALLOWED_PIN >= 0) ledService(LED_ALLOWED_PIN, ledAllowedOff, now);
+}
 // Drain upstream replies and a whole RX burst of client queries per call (capped, so web/OTA
 // still get a turn). Returns true if any packet was handled this call.
 static bool handleDns() {
@@ -594,7 +620,7 @@ static bool handleDns() {
     bool ban = c && c->banned;
     bool blocked = ban || (blockingOn && dl && numHashes && isBlocked(domain));
     int rlen = 0;
-    if (blocked) { rlen = buildBlocked(qend, qtype); totalBlocked++; if (c) c->blocked++; logQuery(cip, dl, domain, ban ? LOG_BANNED : LOG_BLOCKED); }
+    if (blocked) { rlen = buildBlocked(qend, qtype); totalBlocked++; ledPulse(LED_BLOCKED_PIN, ledBlockedOff); if (c) c->blocked++; logQuery(cip, dl, domain, ban ? LOG_BANNED : LOG_BLOCKED); }
     else {
       const int ql = qend - 12;
       const uint64_t ckey = (dl && ql > 0 && ql <= 260) ? questionKey(buf + 12, ql, (buf[10] | buf[11]) != 0) : 0;
@@ -606,7 +632,7 @@ static bool handleDns() {
       }
       uint8_t st = rlen ? LOG_CACHED : LOG_ALLOWED;
       if (!rlen && !forwardAsync(cip, cport, qlen, qend, ckey)) st = LOG_LIMITED;   // dropped: not counted as allowed
-      if (st != LOG_LIMITED) { totalAllowed++; if (c) c->allowed++; }
+      if (st != LOG_LIMITED) { totalAllowed++; ledPulse(LED_ALLOWED_PIN, ledAllowedOff); if (c) c->allowed++; }
       logQuery(cip, dl, domain, st);
     }
     if (rlen > 0) { dnsServer.beginPacket(cip, cport); dnsServer.write(buf, rlen); dnsServer.endPacket(); }
@@ -1081,6 +1107,7 @@ static void dnsTask(void*) {
       Lock l;
       if (!blockingOn && resumeAt && (int32_t)(millis() - resumeAt) >= 0) { blockingOn = true; resumeAt = 0; }
       handleDns();
+      ledTick();
     }
     vTaskDelay(1);   // 1 tick = 1 ms: lets the web task take the lock, and keeps the chip cool when idle
   }
@@ -1090,6 +1117,11 @@ void setup() {
   stateMtx = xSemaphoreCreateRecursiveMutex();
   Serial.begin(115200); delay(300);
   Serial.println("\n[acme-dns] booting");
+  if (LED_BLOCKED_PIN >= 0) { pinMode(LED_BLOCKED_PIN, OUTPUT); digitalWrite(LED_BLOCKED_PIN, LOW); }
+  if (LED_ALLOWED_PIN >= 0) { pinMode(LED_ALLOWED_PIN, OUTPUT); digitalWrite(LED_ALLOWED_PIN, LOW); }
+  // LED self-test at power-on: red, then green, so wiring and colours can be checked by eye.
+  if (LED_BLOCKED_PIN >= 0) { digitalWrite(LED_BLOCKED_PIN, HIGH); delay(250); digitalWrite(LED_BLOCKED_PIN, LOW); }
+  if (LED_ALLOWED_PIN >= 0) { digitalWrite(LED_ALLOWED_PIN, HIGH); delay(250); digitalWrite(LED_ALLOWED_PIN, LOW); }
   if (!LittleFS.begin(true)) Serial.println("LittleFS FAILED");
   openBlocklist();
   if (numHashes) Serial.printf("blocklist: %u domains\n", numHashes);
