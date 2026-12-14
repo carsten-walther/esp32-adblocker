@@ -638,7 +638,29 @@ static String htmlEscape(const String& s) {
   return o;
 }
 
-#include "page.h"   // dashboard HTML (PROGMEM) — see issue #6
+// ---------- dashboard ----------
+// Sources live in src/web/ and are embedded by board_build.embed_txtfiles (platformio.ini); the
+// files are NUL-terminated and stay in flash. index.html holds %BRAND%, %STYLE% and %SCRIPT%
+// placeholders, which are filled in while streaming, so the browser still gets a single document.
+extern const char dashHtml[] asm("_binary_src_web_index_html_start");
+extern const char dashCss[]  asm("_binary_src_web_style_css_start");
+extern const char dashJs[]   asm("_binary_src_web_app_js_start");
+static void sendPart(const char* p, size_t n) { if (n) web.sendContent(p, n); }   // an empty chunk would end the response
+static void sendDashboard() {
+  web.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  web.send(200, "text/html", "");
+  const char* p = dashHtml;
+  while (*p) {
+    const char* t = strchr(p, '%');
+    if (!t) { sendPart(p, strlen(p)); break; }
+    sendPart(p, t - p);
+    if (!strncmp(t, "%BRAND%", 7))       { sendPart(BRAND_NAME, strlen(BRAND_NAME)); p = t + 7; }
+    else if (!strncmp(t, "%STYLE%", 7))  { sendPart(dashCss, strlen(dashCss));       p = t + 7; }
+    else if (!strncmp(t, "%SCRIPT%", 8)) { sendPart(dashJs, strlen(dashJs));         p = t + 8; }
+    else                                 { sendPart(t, 1);                           p = t + 1; }   // a plain '%'
+  }
+  web.sendContent("");                                 // terminate the chunked response
+}
 
 // ---------- login throttle ----------
 // Wrong dashboard logins are counted per source IP; AUTH_MAX_FAILS in a row lock that IP out for
@@ -1083,7 +1105,7 @@ void setup() {
 
   dnsServer.begin(DNS_PORT); upstreamCli.begin(0);
   { const char* hdrs[] = { CSRF_HEADER }; web.collectHeaders(hdrs, 1); }   // needed for requireAuth()'s CSRF check
-  web.on("/", []() { web.send_P(200, "text/html", PAGE); });
+  web.on("/", []() { sendDashboard(); });
   web.on("/stats.json", handleStats);
   web.on("/log.json", handleLog);
   web.on("/logcfg", []() {                    // /logcfg?on=1|0 (off wipes the buffer) and/or ?clear=1

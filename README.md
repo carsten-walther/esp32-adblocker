@@ -204,6 +204,14 @@ in `secrets.h` einen echten Wert setzt und neu flashst. DNS funktioniert weiterh
 `ArduinoOTA` wird so nicht gesperrt: Es startet auch mit dem Platzhalter-`OTA_PASS`, setze
 also auch diesen.
 
+**Remote-Update der Blockliste ist nicht authentifiziert:** Der Abruf prüft das
+TLS-Zertifikat nicht (`setInsecure()`) und akzeptiert auch `http://`. Wer im Netzwerkpfad
+zwischen Gerät und Quelle sitzt, kann eine Liste unterschieben, die nichts blockiert oder
+legitime Domains sperrt. Die CRC32 im Dateiformat schützt nur vor Übertragungsfehlern, nicht
+vor Manipulation. Firmware flashen kann er so nicht (das erfordert Login bzw. `OTA_PASS`).
+Nutze die Funktion nur in einem Netzwerk, dem Du vertraust, oder lade die Liste stattdessen
+manuell über das Dashboard hoch.
+
 **Login-Drosselung:** 5 falsche Dashboard-Logins in Folge von einer IP sperren diese IP
 für 60 s (HTTP 429). Eine Anfrage ohne Zugangsdaten (der erste Versuch des Browsers vor
 dem Login-Prompt) zählt nicht.
