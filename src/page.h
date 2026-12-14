@@ -36,6 +36,7 @@ input,select{background:var(--bg);border:1px solid var(--line);color:var(--fg);b
 <nav id=nav><button data-t=ov>Overview</button><button data-t=lg>Log</button><button data-t=bl>Blocklist</button><button data-t=nw>Network</button><button data-t=sy>System</button></nav></div></header>
 <div class=wrap>
 <div id=credwarn class=alert style=display:none>⚠️ <b>Default credentials in use.</b> WEB_PASS/OTA_PASS in <code>secrets.h</code> are still the placeholder values — anyone can read them in the public repo. While WEB_PASS is a placeholder, every change from this dashboard is locked (403). Set real values and reflash.</div>
+<div id=blwarn class=alert style=display:none>⚠️ <b>Blocklist not readable.</b> The stored list is in an unsupported (old 5-byte) format, so nothing is blocked and all lookups are forwarded. Build a new <code>blocklist.bin</code> with <code>tools/build_blocklist.py</code> and upload it under <i>Blocklist</i>, or let the remote auto-update fetch a v2 list.</div>
 
 <section id=ov>
 <div id=blockbar><span id=blockdot style=font-size:20px>🛡️</span><b id=blockstate style=flex:1 data-on=1>Blocking active</b>
@@ -75,6 +76,9 @@ input,select{background:var(--bg);border:1px solid var(--line);color:var(--fg);b
 <form class=row onsubmit="saveDns2();return false"><label for=dnsip2>Secondary</label><input id=dnsip2 placeholder="optional, e.g. 1.1.1.1"><button>Save</button></form>
 <p class=hint>Allowed lookups are forwarded to the primary. If it doesn't answer within 0.8 s the secondary is asked too; an empty secondary field removes it. Keep the default if this box is the <i>backup</i> for a Pi-hole/AdGuard your router hands out &mdash; forwarding there fails exactly when the backup is needed.</p>
 <h2>Resolver health</h2><div class=cards id=hlth></div>
+<h2>Use this device as DNS</h2>
+<div class=row><label>Address</label><code id=myip>&mdash;</code></div>
+<p class=hint>Enter this address as the DNS server in your router's DHCP settings, then reconnect your devices or renew their leases so they pick it up. Keep a public resolver (e.g. <code>9.9.9.9</code>) as the second DNS entry if your router has one: if this device is off or restarting, name resolution then keeps working, just without blocking. The menu names differ between routers. If your router also announces an IPv6 DNS server, devices may use that one and bypass the blocker.</p>
 <h2>WiFi</h2>
 <div class=row><button onclick="if(confirm('Forget saved WiFi and reboot into the setup portal?'))forgetWifi()">Forget WiFi</button></div>
 <p class=hint>Reboots into the setup access point so the device can join another network.</p>
@@ -82,6 +86,9 @@ input,select{background:var(--bg);border:1px solid var(--line);color:var(--fg);b
 
 <section id=sy>
 <h2>Device</h2><div class=cards id=dev></div>
+<h2>Restart</h2>
+<div class=row><button onclick="if(confirm('Restart the device? DNS is unavailable for a few seconds.'))restartDev()">Restart</button><span id=rsmsg class=msg></span></div>
+<p class=hint>Reboots the device; DNS is unavailable for a few seconds and the dashboard has to be reloaded afterwards. Settings and the blocklist are kept, the query log and the counters are reset.</p>
 <h2>Firmware update</h2>
 <form class=row id=fwf><input type=file id=fwb accept=.bin class=grow><button>Flash firmware</button><span id=fwmsg class=msg></span></form>
 <p class=hint>Upload <code>.pio/build/&lt;env&gt;/firmware.bin</code> (<code>esp32dev</code>) &mdash; the device verifies it and reboots into it.</p>
@@ -112,9 +119,10 @@ async function load(){if(L){L=2;return}L=1;let s;
 try{let r=await fetch('/stats.json');if(!r.ok)throw 0;s=await r.json()}catch(_){err('✗ device unreachable or login required');L=0;return}
 let again=L==2;L=0;render(s);if(again)load()}
 function render(s){
-host.textContent='@ '+s.ip;
+host.textContent='@ '+s.ip;myip.textContent=s.ip;
 lgOn=!!s.logon;lgbtn.textContent=lgOn?'Disable logging':'Enable logging';lgmsg.textContent=lgOn?'● recording':'off';
 credwarn.style.display=s.defcreds?'block':'none';
+blwarn.style.display=s.blbad?'block':'none';
 let on=s.blocking!==false;blockstate.dataset.on=on?'1':'0';
 blockdot.textContent=on?'🛡️':'⏸️';blockbar.style.borderColor=on?'':'#f0883e';
 blockstate.textContent=on?'Blocking active':(s.resumeIn>0?'Paused — resumes in '+s.resumeIn+'s':'Paused');
@@ -140,6 +148,12 @@ cl.addEventListener('click',e=>{if(e.target.classList.contains('rmbtn'))api('/un
 function saveUpd(){api('/setupdate?u='+encodeURIComponent(uurl.value.trim())+'&h='+(parseInt(uiv.value)||24)).then(load)}
 function fetchNow(){ustat.textContent='fetching...';api('/fetchnow').then(async r=>{if(r)ustat.textContent=await r.text();load()})}
 function forgetWifi(){api('/forgetwifi').then(async r=>{if(r)alert(await r.text())})}
+// After a restart wait until the device answers again (any HTTP status counts), then reload.
+async function restartDev(){let r=await api('/restart');if(!r)return;
+rsmsg.textContent='restarting…';await new Promise(f=>setTimeout(f,3000));
+for(let i=0;i<40;i++){try{await fetch('/stats.json',{cache:'no-store'});location.reload();return}catch(_){}
+await new Promise(f=>setTimeout(f,1500))}
+rsmsg.textContent='device did not come back — reload the page manually'}
 function saveDns(){let v=dnsip.value.trim();if(v)api('/setdns?ip='+encodeURIComponent(v)).then(load)}
 function saveDns2(){api('/setdns?ip2='+encodeURIComponent(dnsip2.value.trim())).then(load)}
 function presetDns(ip){dnsip.value=ip;saveDns()}

@@ -14,6 +14,12 @@ if {"buildfs", "uploadfs", "uploadfsota"} & set(COMMAND_LINE_TARGETS):
     root = env.subst("$PROJECT_DIR")  # noqa: F821
     out = os.path.join(root, "data", "blocklist.bin")
     if os.path.isfile(out) and os.path.getsize(out) > 0:
+        with open(out, "rb") as f:
+            magic = f.read(4)
+        if magic != b"ADBL":
+            sys.stderr.write("blocklist: data/blocklist.bin is in the old 5-byte format, the firmware no "
+                             "longer reads it. Delete it to rebuild it in the v2 format.\n")
+            env.Exit(1)  # noqa: F821
         print("blocklist: using existing data/blocklist.bin (delete it to rebuild)")
     else:
         os.makedirs(os.path.dirname(out), exist_ok=True)

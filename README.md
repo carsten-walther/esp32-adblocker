@@ -1,315 +1,333 @@
 # Acme DNS Shield
 
-A **Pi-hole-style DNS ad-blocker** that runs on a **classic ESP32** (DevKit / WROOM, 4 MB flash) — *no PSRAM required*.
-The supported target is `esp32dev`; the ESP8266 is no longer supported.
+Ein **DNS-Werbeblocker im Pi-hole-Stil**, der auf einem **klassischen ESP32** (DevKit / WROOM, 4 MB Flash) läuft – *ohne PSRAM*.
+Unterstützt wird das Target `esp32dev`; der ESP8266 wird nicht mehr unterstützt.
 
-The trick everyone misses: you don't need to keep the blocklist in RAM. Store the
-domains as **sorted 40-bit hashes in flash** and binary-search them. 140,000+ domains
-fit in ~0.7 MB of flash and are matched in ~10 ms, using **~50 KB of RAM**.
+Der Kniff, den die meisten übersehen: Die Blockliste muss nicht im RAM liegen. Die
+Domains werden als **40-Bit-Hashes im Flash** abgelegt (3 Byte pro Eintrag plus eine
+Bucket-Tabelle) und per Bucket-Lookup durchsucht. Über 140.000 Domains passen in ca.
+0,6 MB Flash und werden in ca. 10 ms gefunden – bei **ca. 50 KB RAM**.
 
 ```
-query in ──▶ extract domain ──▶ FNV-1a hash (+ parent suffixes)
-         ──▶ binary-search the flash hash table
-              ├─ hit  ──▶ answer 0.0.0.0   (sinkholed)
-              └─ miss ──▶ forward to upstream resolver, relay the reply
+Anfrage ──▶ Domain extrahieren ──▶ FNV-1a-Hash (+ übergeordnete Suffixe)
+        ──▶ Bucket-Lookup in der Hash-Tabelle im Flash
+             ├─ Treffer ──▶ Antwort 0.0.0.0   (Sinkhole)
+             └─ kein Treffer ──▶ an Upstream-Resolver weiterleiten, Antwort zurückgeben
 ```
 
-## Why this is interesting
+## Warum das interessant ist
 
-Most ESP32 DNS sinkholes load the blocklist (domain *strings*) into RAM, so they
-demand PSRAM. This project stores fixed **5-byte (40-bit) hashes in flash** instead:
+Die meisten ESP32-DNS-Sinkholes laden die Blockliste (Domain-*Strings*) in den RAM und
+brauchen deshalb PSRAM. Dieses Projekt speichert stattdessen **40-Bit-Hashes im Flash**.
+Die oberen 16 Bit wählen einen Bucket aus, nur die unteren 24 Bit (3 Byte) stehen pro
+Eintrag in der Datei; dazu kommt eine feste Bucket-Tabelle von ca. 192 KB:
 
-| | string-in-RAM approach | this (hash-in-flash) |
+| | Strings im RAM | dieser Ansatz (Hashes im Flash) |
 |---|---|---|
-| Hardware | ESP32 + PSRAM | ESP32, no PSRAM |
-| 141k domains | ~2.5 MB of RAM | **0.67 MB of flash** |
-| RAM used | most of it | **~50 KB** |
-| Lookup | string compare | ~18 flash reads (~10 ms incl. WiFi RTT) |
-| Collisions | n/a | 0 at 141k (1 at 537k) |
+| Hardware | ESP32 + PSRAM | ESP32, kein PSRAM |
+| 141k Domains | ca. 2,5 MB RAM | **0,62 MB Flash** |
+| RAM-Verbrauch | der größte Teil | **ca. 50 KB** |
+| Lookup | String-Vergleich | 2 Flash-Lesezugriffe (Bucket-Tabelle, Bucket-Einträge) |
+| Kollisionen | n/a | 0 bei 141k (1 bei 537k) |
 
-**Why 40 bits?** It's the sweet spot for this flash budget. Collisions follow the
-birthday bound — at 141k domains you get ~0, at 537k about 1 (i.e. one unlucky
-domain gets over-blocked). Dropping to 32 bits would save 20% of the flash but
-cost ~7 collisions at 250k; going to 64 bits wastes 3 bytes per domain to solve
-a problem you don't have.
+**Warum 40 Bit?** Das ist der beste Kompromiss für dieses Flash-Budget. Kollisionen
+folgen der Geburtstagsschranke – bei 141k Domains sind es ca. 0, bei 537k etwa 1 (eine
+unglückliche Domain wird zu Unrecht blockiert). 32 Bit würden ein Drittel der
+Eintragsdaten sparen, aber ca. 7 Kollisionen bei 250k verursachen; 64 Bit verschwenden
+3 Byte pro Domain, um ein Problem zu lösen, das Du nicht hast.
 
-The same trick scales with flash size: more flash holds proportionally more
-hashes, and hashes in flash beat strings in PSRAM basically everywhere.
+**Dateiformat (v2):** 16-Byte-Header (Magic `ADBL`, Version, Eintragsanzahl, CRC32),
+Bucket-Tabelle, Einträge. Gegenüber dem früheren flachen 5-Byte-Format ist die Datei ab
+ca. 98k Einträgen kleiner: bei der Standardliste (ca. 112k) nur geringfügig, bei 250k ca.
+24 %, bei 537k ca. 33 %. Die Spezifikation steht im Kopf von `tools/build_blocklist.py`.
+Alte Dateien im 5-Byte-Format liest die Firmware nicht mehr (siehe unten).
+
+Der Ansatz skaliert mit der Flash-Größe: Mehr Flash fasst proportional mehr Hashes, und
+Hashes im Flash schlagen Strings im PSRAM praktisch überall.
 
 ## Hardware
 
-- Classic **ESP32** (DevKit / WROOM, 4 MB flash, **no PSRAM needed**): `pio run -e esp32dev -t upload` and `pio run -e esp32dev -t uploadfs`. Its temperature reading is uncalibrated, so treat it as approximate.
-- Power it from a **stable USB source** (a phone charger or your router's USB port).
-  Cheap/loose USB adapters can brown out the radio during WiFi transmit.
+- Klassischer **ESP32** (DevKit / WROOM, 4 MB Flash, **kein PSRAM nötig**): `pio run -e esp32dev -t upload` und `pio run -e esp32dev -t uploadfs`. Die Temperaturanzeige ist nicht kalibriert und daher nur ein Näherungswert.
+- Versorge ihn über eine **stabile USB-Quelle** (Handy-Ladegerät oder der USB-Port des Routers).
+  Billige oder wackelige USB-Netzteile können das Funkmodul beim WiFi-Senden in einen Brown-out treiben.
 
-### Tuning for larger lists
+### Größere Listen
 
-The default list (~112k domains) resolves with no misses: the widest flash-index bucket
-holds about 112 hashes, well inside the 256-hash scan window (`MAX_RANGE`). If you load a
-much larger list, raise `INDEX_ENTRIES` and keep `MAX_RANGE >= ceil(domains / INDEX_ENTRIES)`
-(set both in `build_flags`) — `inFlash()` clamps the bucket it scans to `MAX_RANGE`, so a
-too-small value silently misses hashes.
+Es gibt nichts anzupassen: Die 65.536 Buckets sind fest im Format verankert. Ein Bucket mit
+bis zu `MAX_RANGE` (256) Einträgen wird in einem Rutsch gelesen und gescannt; ein größerer
+(bei der Standardliste hat der Durchschnitt ca. 2 Einträge) wird per Binärsuche im Flash
+durchsucht. Es werden also keine Hashes übersehen. Die Obergrenze des Formats sind
+16,7 Mio. Einträge (24-Bit-Offsets); praktisch begrenzt der Flash früher.
 
-## Build & flash (PlatformIO)
+## Build & Flash (PlatformIO)
 
-One USB flash to get going — after that, **firmware and blocklist both update over WiFi** (see below).
+Einmal per USB flashen, dann läuft es – danach werden **Firmware und Blockliste per WiFi aktualisiert** (siehe unten).
 
-> ⚠️ Use a **current PlatformIO** — the VSCode PlatformIO extension's bundled core, or
-> `pip install -U platformio` in a venv. The distro/apt `platformio` package (e.g. 4.3.4) is
-> too old and fails with `AttributeError: ... 'resultcallback'` (issue #4). The platform version is
-> pinned in `platformio.ini` (newer ones built a larger image that can overflow the OTA slot).
+> ⚠️ Verwende ein **aktuelles PlatformIO** – den mitgelieferten Core der VSCode-PlatformIO-Extension
+> oder `pip install -U platformio` in einem venv. Das Distro-/apt-Paket `platformio` (z. B. 4.3.4) ist
+> zu alt und scheitert mit `AttributeError: ... 'resultcallback'` (Issue #4). Die Plattform-Version ist
+> in `platformio.ini` festgepinnt (neuere Versionen erzeugten ein größeres Image, das den OTA-Slot überlaufen kann).
 
 ```bash
-# 1. copy the secrets template (gitignored, stays local) and edit it:
-#    - WIFI_SSID / WIFI_PASS are optional — leave the placeholders and use the
-#      on-device setup portal instead (below).
-#    - WEB_USER / WEB_PASS / OTA_PASS are NOT optional: they gate the dashboard's
-#      state-changing endpoints (/ban, /addblock, /upload, /update, /setupdate,
-#      /forgetwifi) and network OTA. Pick real values — these used to be wide
-#      open to anyone on the LAN.
+# 1. Secrets-Vorlage kopieren (in .gitignore, bleibt lokal) und bearbeiten:
+#    - WIFI_SSID / WIFI_PASS sind optional – lass die Platzhalter stehen und nutze
+#      stattdessen das Setup-Portal auf dem Gerät (siehe unten).
+#    - WEB_USER / WEB_PASS / OTA_PASS sind NICHT optional: Sie schützen die
+#      zustandsändernden Endpunkte des Dashboards (/ban, /addblock, /upload, /update,
+#      /setupdate, /forgetwifi) und das Netzwerk-OTA. Wähle echte Werte – früher waren
+#      diese für jeden im LAN offen.
 cp src/secrets.example.h src/secrets.h
-#    then edit src/secrets.h
+#    danach src/secrets.h bearbeiten
 
-#    The product name shown in the dashboard and the setup page is BRAND_NAME in
+#    Der Produktname im Dashboard und auf der Setup-Seite ist BRAND_NAME in
 #    platformio.ini (build_flags).
 
-# 2. the blocklist hash table (default = StevenBlack base + Hagezi Light, ~100k entries,
-#    WhatsApp/social safe) is built automatically by step 3 if data/blocklist.bin is
-#    missing. Delete the file to rebuild it, edit custom_blocklist_sources in
-#    platformio.ini to change the lists, or build it by hand:
+# 2. Die Hash-Tabelle der Blockliste (Standard = StevenBlack Base + Hagezi Light, ca. 100k Einträge,
+#    WhatsApp/Social-sicher) wird von Schritt 3 automatisch gebaut, wenn
+#    data/blocklist.bin fehlt. Lösche die Datei, um neu zu bauen, ändere
+#    custom_blocklist_sources in platformio.ini, um die Listen zu wechseln, oder baue sie von Hand:
 python3 tools/build_blocklist.py data/blocklist.bin
 
-# 3. flash firmware + the blocklist filesystem (the one and only USB flash)
+# 3. Firmware + Blocklisten-Dateisystem flashen (der einzige USB-Flash)
 pio run -t upload
 pio run -t uploadfs
 
-# 4. watch it boot, note the IP / open the dashboard
+# 4. Boot beobachten, IP notieren / Dashboard öffnen
 pio device monitor          # -> http://acme-dns.local
 ```
 
-### Your own blocklists
+### Eigene Blocklisten
 
-`build_blocklist.py OUT.bin [SOURCE ...]` takes any mix of URLs and local files, in any of
-these formats:
+`build_blocklist.py OUT.bin [SOURCE ...]` akzeptiert beliebige Mischungen aus URLs und
+lokalen Dateien in diesen Formaten:
 
-- **hosts files** — `0.0.0.0 ads.example.com tracker.example.com` (all domains on the line are included)
-- **plain domain lists** — one domain per line
-- **AdGuard / Adblock basic rules** — `||ads.example.com^` blocks, `@@||ok.example.com^`
-  removes a domain (e.g. to mirror an AdGuard Home allowlist)
+- **Hosts-Dateien** – `0.0.0.0 ads.example.com tracker.example.com` (alle Domains der Zeile werden übernommen)
+- **Einfache Domainlisten** – eine Domain pro Zeile
+- **AdGuard-/Adblock-Basisregeln** – `||ads.example.com^` blockt, `@@||ok.example.com^`
+  entfernt eine Domain (z. B. um eine AdGuard-Home-Allowlist zu spiegeln)
 
-A blocked domain also blocks its subdomains. Rules a DNS hash list can't express (regex,
-wildcards, `$` modifiers, cosmetic `##` rules) are skipped and counted. An `@@` rule only
-un-blocks that exact entry — it can't carve a subdomain out of a blocked parent. If a source
-can't be downloaded the build stops instead of silently producing a smaller list
-(`--allow-missing` to override).
+Eine blockierte Domain blockiert auch ihre Subdomains. Regeln, die eine DNS-Hash-Liste
+nicht abbilden kann (Regex, Wildcards, `$`-Modifier, kosmetische `##`-Regeln), werden
+übersprungen und gezählt. Eine `@@`-Regel hebt nur genau diesen Eintrag auf – eine
+Subdomain lässt sich damit nicht aus einer blockierten Parent-Domain herauslösen. Lässt
+sich eine Quelle nicht herunterladen, bricht der Build ab, statt stillschweigend eine
+kleinere Liste zu erzeugen (mit `--allow-missing` übersteuerbar).
 
-### WiFi setup (no re-flash needed)
+### WiFi-Einrichtung (ohne erneutes Flashen)
 
-If it can't connect (or you never set `secrets.h`), it starts an open access point
-**`Acme-DNS-XXXX`** with a captive portal — join it from a phone, pick your network,
-type the password, done. To move it to a new network later: click **Forget WiFi** on
-the dashboard, or hold the **BOOT** button while powering on, and the setup portal
-comes back. (`/forgetwifi` requires auth now, so it's no longer a bare URL you can
-just visit — see Security below.)
+Kann sich das Gerät nicht verbinden (oder hast Du `secrets.h` nie gesetzt), startet es
+einen offenen Access Point **`Acme-DNS-XXXX`** mit Captive Portal – per Handy beitreten,
+Netzwerk wählen, Passwort eingeben, fertig. Um es später in ein anderes Netzwerk zu
+bringen: im Dashboard auf **Forget WiFi** klicken oder beim Einschalten die
+**BOOT**-Taste gedrückt halten, dann erscheint das Setup-Portal wieder.
+(`/forgetwifi` erfordert jetzt Authentifizierung und ist keine einfache URL mehr, die Du
+aufrufen kannst – siehe Abschnitt Sicherheit.)
 
-The setup AP always runs at 8.5 dBm. To pin the station's TX power (ESP32 only), build with
-e.g. `-DWIFI_TX_POWER=WIFI_POWER_8_5dBm` in `build_flags`.
+Der Setup-AP sendet immer mit 8,5 dBm. Um die Sendeleistung der Station festzulegen (nur
+ESP32), baue z. B. mit `-DWIFI_TX_POWER=WIFI_POWER_8_5dBm` in `build_flags`.
 
-## Over-the-air updates (no more USB)
+## Over-the-Air-Updates (kein USB mehr)
 
-The dashboard at **http://acme-dns.local** does it all:
+Das Dashboard unter **http://acme-dns.local** erledigt alles:
 
-- **Blocklist** — drop a freshly built `blocklist.bin` into *Blocklist → Upload*, or set a
-  URL under *Remote auto-update* and the device pulls a prebuilt `blocklist.bin`
-  on a schedule.
-- **Firmware** — upload `.pio/build/esp32dev/firmware.bin` under *Firmware → OTA update*; the
-  device verifies it and reboots into the new image. Or push over WiFi from the CLI:
+- **Blockliste** – lade eine frisch gebaute `blocklist.bin` unter *Blocklist → Upload* hoch,
+  oder trage unter *Remote auto-update* eine URL ein, dann holt das Gerät eine fertige
+  `blocklist.bin` nach Zeitplan.
+- **Firmware** – lade `.pio/build/esp32dev/firmware.bin` unter *Firmware → OTA update*
+  hoch; das Gerät prüft sie und startet in das neue Image. Oder per CLI über WiFi:
   ```bash
   pio run -t upload --upload-port acme-dns.local --upload-protocol espota
   ```
 
-**4 MB flash tradeoff:** firmware OTA needs *two* app slots, which leaves ~1.3 MB for the
-blocklist (**~250k domains max**). The aggressive 537k "ultimate" list only fits the
-single-app partition table (no firmware OTA). Pick your tradeoff in `partitions.csv`.
+**Kompromiss bei 4 MB Flash:** Firmware-OTA braucht *zwei* App-Slots, wodurch ca. 1,3 MB für
+die Blockliste bleiben (**max. ca. 370k Domains** im 3-Byte-Format, vorher ca. 250k; ein
+rechnerischer Wert, ohne LittleFS-Overhead und ohne Platz für das parallele Hochladen
+einer neuen Liste). Die aggressive „Ultimate“-Liste mit 537k Einträgen passt nur in die
+Partitionstabelle mit einer App (kein Firmware-OTA). Den Kompromiss legst Du in
+`partitions.csv` fest.
 
-## Security
+**Umstieg vom alten 5-Byte-Format:** Ein Firmware-Update ändert das Dateisystem nicht. Ein
+Gerät mit alter `blocklist.bin` leitet danach alles ohne Blockieren weiter und meldet das
+über die serielle Konsole, bis Du eine neue Liste hochlädst oder abrufen lässt. Eine alte
+`data/blocklist.bin` im Projekt stoppt `pio run -t uploadfs` mit einer Fehlermeldung;
+lösche sie, dann wird sie neu gebaut. Hochgeladene oder abgerufene Dateien werden auf Header,
+Größe, Bucket-Tabelle und CRC32 geprüft; alte Dateien werden abgelehnt.
 
-The dashboard page itself (`/`) is open, but `/stats.json` (client IPs and MACs are
-personal data) and every state-changing endpoint require **HTTP Basic Auth**
-(`WEB_USER`/`WEB_PASS` from `secrets.h`). The browser asks for the login once when the
-dashboard loads. State-changing endpoints:
+## Sicherheit
 
-- `/ban`, `/addblock`, `/unblock`, `/forgetwifi`
-- `/upload`, `/update` (blocklist and firmware OTA)
+Die Dashboard-Seite selbst (`/`) ist offen, aber `/stats.json` (Client-IPs und MACs sind
+personenbezogene Daten) und jeder zustandsändernde Endpunkt erfordern **HTTP Basic Auth**
+(`WEB_USER`/`WEB_PASS` aus `secrets.h`). Der Browser fragt die Zugangsdaten einmal beim
+Laden des Dashboards ab. Zustandsändernde Endpunkte:
+
+- `/ban`, `/addblock`, `/unblock`, `/forgetwifi`, `/restart`
+- `/upload`, `/update` (Blockliste und Firmware-OTA)
 - `/setupdate`, `/fetchnow`
 
-Network OTA (`ArduinoOTA`, e.g. `pio run -t upload --upload-port acme-dns.local
---upload-protocol espota`) requires `OTA_PASS` from the same file.
+Netzwerk-OTA (`ArduinoOTA`, z. B. `pio run -t upload --upload-port acme-dns.local
+--upload-protocol espota`) erfordert `OTA_PASS` aus derselben Datei.
 
-Without this, anyone who could reach the device on the LAN could reflash it
-with arbitrary firmware or rewrite the blocklist with zero credentials — worth
-knowing given the device sits in the path of every DNS query on your network.
-Custom blocked-domain names are also HTML-escaped before being rendered on the
-dashboard, closing a stored-XSS path where a domain string containing markup
-(added via `/addblock`) would otherwise execute in the viewing browser.
+Ohne diesen Schutz könnte jeder, der das Gerät im LAN erreicht, es mit beliebiger
+Firmware neu flashen oder die Blockliste ohne Zugangsdaten überschreiben – relevant, weil
+das Gerät im Pfad jeder DNS-Anfrage Deines Netzwerks sitzt. Eigene gesperrte Domainnamen
+werden außerdem vor der Darstellung im Dashboard HTML-escaped. Das schließt einen
+Stored-XSS-Pfad, bei dem ein Domain-String mit Markup (über `/addblock` hinzugefügt)
+sonst im Browser des Betrachters ausgeführt würde.
 
-**Basic Auth here is a LAN-trust-boundary control, not encryption.** Everything
-is plain HTTP on :80 — this chip has no realistic budget to run a TLS server.
-Basic Auth credentials are base64 (not encrypted) and sent on every authenticated
-request; anyone who can already sniff your LAN traffic (open/guest WiFi, ARP
-spoofing) can read them off the wire. This hardens against the common case —
-another device on your network hitting the API with no credentials at all, or a
-browser tab CSRF'ing it — not against an on-path network attacker.
+**Basic Auth ist hier eine Kontrolle an der LAN-Vertrauensgrenze, keine Verschlüsselung.**
+Alles läuft über unverschlüsseltes HTTP auf Port 80 – dieser Chip hat kein realistisches
+Budget für einen TLS-Server. Basic-Auth-Zugangsdaten sind Base64 (nicht verschlüsselt) und
+werden bei jeder authentifizierten Anfrage mitgesendet; wer Deinen LAN-Verkehr bereits
+mitlesen kann (offenes/Gast-WiFi, ARP-Spoofing), kann sie direkt ablesen. Das schützt
+gegen den üblichen Fall – ein anderes Gerät im Netzwerk, das die API ganz ohne
+Zugangsdaten anspricht, oder ein Browser-Tab, der sie per CSRF ansteuert – nicht gegen
+einen Angreifer im Netzwerkpfad.
 
-**CSRF via cached Basic Auth:** browsers auto-attach cached Basic Auth
-credentials to *any* subsequent request to an already-authenticated origin —
-including one triggered by a totally unrelated page the same browser visits
-later (e.g. `<img src="http://acme-dns.local/forgetwifi">`, no JS required).
-That would let any webpage silently drive this API once you've logged into the
-dashboard once, regardless of who's on your LAN. Every mutating endpoint above
-now also requires a custom `X-Requested-With` header, which a plain
-`<img>`/auto-submitted `<form>` CSRF can't attach (only same-origin `fetch()`
-can, which is what the dashboard's own JS does) — this is why `/forgetwifi` is
-no longer a bare URL you can visit directly; use the dashboard button instead.
+**CSRF über gecachte Basic Auth:** Browser hängen gecachte Basic-Auth-Zugangsdaten an
+*jede* weitere Anfrage an einen bereits authentifizierten Origin an – auch an solche, die
+von einer völlig fremden Seite im selben Browser ausgelöst werden (z. B.
+`<img src="http://acme-dns.local/forgetwifi">`, ganz ohne JS). Damit könnte jede Webseite
+die API unbemerkt steuern, sobald Du Dich einmal im Dashboard angemeldet hast – egal, wer
+sonst im LAN ist. Jeder oben genannte verändernde Endpunkt verlangt daher zusätzlich einen
+eigenen `X-Requested-With`-Header, den ein einfaches `<img>`/automatisch abgesendetes
+`<form>` nicht setzen kann (nur ein Same-Origin-`fetch()`, wie ihn das JS des Dashboards
+verwendet). Deshalb ist `/forgetwifi` keine einfache URL mehr, die Du direkt aufrufen
+kannst; nutze stattdessen den Button im Dashboard.
 
-**Default credentials:** if `secrets.h` still has the placeholder
-`CHANGE_ME_WEB_PASSWORD` / `CHANGE_ME_OTA_PASSWORD` values from
-`secrets.example.h`, the device boots with a "password" that's public (it's
-sitting in this repo's example file). The firmware logs a warning over serial
-and shows a banner on the dashboard when this is the case. With the placeholder
-`WEB_PASS` all state-changing web endpoints (including `/upload` and `/update`)
-are **locked** and answer `403` until you set a real value in `secrets.h` and
-reflash. DNS keeps working. `ArduinoOTA` is not locked this way: it still starts
-with the placeholder `OTA_PASS`, so set that one too.
+**Standard-Zugangsdaten:** Stehen in `secrets.h` noch die Platzhalter
+`CHANGE_ME_WEB_PASSWORD` / `CHANGE_ME_OTA_PASSWORD` aus `secrets.example.h`, bootet das
+Gerät mit einem „Passwort“, das öffentlich ist (es steht in der Beispieldatei dieses
+Repos). Die Firmware gibt dann eine Warnung über die serielle Schnittstelle aus und zeigt
+ein Banner im Dashboard. Mit dem Platzhalter-`WEB_PASS` sind alle zustandsändernden
+Web-Endpunkte (inkl. `/upload` und `/update`) **gesperrt** und antworten mit `403`, bis Du
+in `secrets.h` einen echten Wert setzt und neu flashst. DNS funktioniert weiterhin.
+`ArduinoOTA` wird so nicht gesperrt: Es startet auch mit dem Platzhalter-`OTA_PASS`, setze
+also auch diesen.
 
-**Login throttle:** 5 wrong dashboard logins in a row from one IP lock that IP out for
-60 s (HTTP 429). A request without credentials (the browser's first try before the
-login prompt) is not counted.
+**Login-Drosselung:** 5 falsche Dashboard-Logins in Folge von einer IP sperren diese IP
+für 60 s (HTTP 429). Eine Anfrage ohne Zugangsdaten (der erste Versuch des Browsers vor
+dem Login-Prompt) zählt nicht.
 
-Out of scope for now: the WiFi setup portal's access point (`Acme-DNS-XXXX`)
-is still open (unencrypted) by design — it needs to be joinable without knowing
-a password first. The real WiFi password you type into the portal is only as
-safe as that local radio link during the brief setup window.
+Vorerst nicht abgedeckt: Der Access Point des WiFi-Setup-Portals (`Acme-DNS-XXXX`) ist
+bewusst offen (unverschlüsselt), weil man ihn ohne vorheriges Passwort beitreten können
+muss. Das echte WiFi-Passwort, das Du im Portal eingibst, ist nur so sicher wie diese
+lokale Funkstrecke während des kurzen Setup-Fensters.
 
-## Query log
+## Abfrage-Log
 
-The **Log** tab shows the last 256 queries: time, client IP, domain and result (allowed,
-blocked, from cache, banned client, rate-limited), with a filter for blocked/allowed and a
-text search. It is **off by default and off again after every restart**. Switch it on in the
-tab; switching it off wipes it, and *Clear* empties it.
+Der Tab **Log** zeigt die letzten 256 Anfragen: Zeit, Client-IP, Domain und Ergebnis
+(erlaubt, blockiert, aus dem Cache, gesperrter Client, ratenbegrenzt), mit einem Filter für
+blockiert/erlaubt und einer Textsuche. Er ist **standardmäßig aus und nach jedem Neustart
+wieder aus**. Im Tab schaltest Du ihn ein; beim Ausschalten wird er geleert, *Clear* leert
+ihn ebenfalls.
 
-- The log lives only in RAM (a 15 KB heap buffer that exists only while logging is on); nothing
-  is written to flash. `LOG_ENTRIES` (256) and `LOG_DOMAIN_LEN` (48, longer domains are cut)
-  can be changed in `build_flags`.
-- `/log.json` needs the dashboard login, like `/stats.json`; `/logcfg` (`?on=1|0`, `?clear=1`)
-  needs login plus the CSRF header.
-- Domains appear lowercase and without `www.` (the DNS parser normalizes them) and only for
-  queries that clients actually send to this box; a browser using DNS-over-HTTPS bypasses it.
-- **Privacy:** the log shows which client asked for which site. In a customer or office
-  network that needs a legal basis, notice to the users and a retention rule; have the
-  responsible person check that before enabling it.
+- Das Log liegt nur im RAM (ein 15-KB-Heap-Puffer, der nur existiert, solange das Logging
+  an ist); in den Flash wird nichts geschrieben. `LOG_ENTRIES` (256) und `LOG_DOMAIN_LEN`
+  (48, längere Domains werden gekürzt) lassen sich in `build_flags` ändern.
+- `/log.json` erfordert wie `/stats.json` den Dashboard-Login; `/logcfg` (`?on=1|0`,
+  `?clear=1`) erfordert Login plus den CSRF-Header.
+- Domains erscheinen kleingeschrieben und ohne `www.` (der DNS-Parser normalisiert sie) und
+  nur für Anfragen, die Clients tatsächlich an dieses Gerät senden; ein Browser mit
+  DNS-over-HTTPS umgeht es.
+- **Datenschutz:** Das Log zeigt, welcher Client welche Seite abgefragt hat. In einem
+  Kunden- oder Büronetzwerk braucht das eine Rechtsgrundlage, eine Information der Nutzer
+  und eine Aufbewahrungsregel; lass das vor dem Einschalten von der verantwortlichen Stelle
+  prüfen.
 
 ## Home Assistant (REST)
 
-[`homeassistant/acme_dns.yaml`](homeassistant/acme_dns.yaml) is a ready-made Home Assistant
-package, no add-on or custom integration needed. It polls `/stats.json` every 30 s and creates:
+[`homeassistant/acme_dns.yaml`](homeassistant/acme_dns.yaml) ist ein fertiges Home-Assistant-
+Package, ohne Add-on oder eigene Integration. Es fragt `/stats.json` alle 30 s ab und legt an:
 
-- **Switch** `Acme DNS blocking` (off = paused until re-enabled) and a binary sensor for the
-  current state, plus a `problem` binary sensor that is on while default credentials are in use
-- **Sensors:** blocked / allowed queries, blocklist size, client count, pause remaining, WiFi
-  signal, temperature, free memory, uptime, upstream DNS, blocklist update status, and the
-  resolver counters (cache hits, upstream timeouts, failovers, rate-limited, non-LAN dropped)
-- **REST commands** `rest_command.acme_dns_pause` (`data: {seconds: 1800}`, 0 = until
-  re-enabled) and `rest_command.acme_dns_resume` for scripts and automations
+- **Schalter** `Acme DNS blocking` (aus = pausiert, bis wieder aktiviert) und einen Binary
+  Sensor für den aktuellen Zustand, dazu einen `problem`-Binary-Sensor, der an ist, solange
+  Standard-Zugangsdaten verwendet werden
+- **Sensoren:** blockierte / erlaubte Anfragen, Blocklisten-Größe, Client-Anzahl, verbleibende
+  Pausenzeit, WiFi-Signal, Temperatur, freier Speicher, Uptime, Upstream-DNS, Status des
+  Blocklisten-Updates sowie die Resolver-Zähler (Cache-Treffer, Upstream-Timeouts, Failovers,
+  ratenbegrenzt, Nicht-LAN verworfen)
+- **REST-Commands** `rest_command.acme_dns_pause` (`data: {seconds: 1800}`, 0 = bis zur
+  Reaktivierung) und `rest_command.acme_dns_resume` für Skripte und Automationen
 
-Setup is described at the top of the file (copy it into `packages/`, set the device IP, add
-`acme_dns_user` / `acme_dns_password` to `secrets.yaml`). The device needs a real `WEB_PASS`:
-with the placeholder, `/pause` and `/resume` stay locked (403). Using the IP instead of
-`acme-dns.local` avoids mDNS problems inside Home Assistant. The same endpoints work from
-anything else, e.g. `curl -u USER:PASS -H 'X-Requested-With: acme-dns' 'http://<device-ip>/pause?s=300'`.
+Die Einrichtung steht am Anfang der Datei (in `packages/` kopieren, Geräte-IP setzen,
+`acme_dns_user` / `acme_dns_password` in `secrets.yaml` ergänzen). Das Gerät braucht ein
+echtes `WEB_PASS`: Mit dem Platzhalter bleiben `/pause` und `/resume` gesperrt (403). Die
+Verwendung der IP statt `acme-dns.local` vermeidet mDNS-Probleme innerhalb von Home
+Assistant. Dieselben Endpunkte funktionieren auch von allem anderen, z. B.
+`curl -u USER:PASS -H 'X-Requested-With: acme-dns' 'http://<device-ip>/pause?s=300'`.
 
-## Reliability
+## Zuverlässigkeit
 
-- **Watchdog:** the web/OTA loop and the DNS task must each check in within 30 s, or the
-  chip reboots. A blocking blocklist download or upload keeps feeding it.
-- **WiFi loss:** if WiFi stays down for 5 minutes the device reboots (and, if it still can't
-  join, falls back to the setup portal).
-- **OTA rollback:** a firmware image flashed over the air (dashboard or `espota`) stays
-  *pending* until the device has had WiFi for 60 s. If it crashes, hangs or never reaches
-  WiFi, the bootloader returns to the previous image on the next reset. Images flashed
-  over USB are not affected. This relies on the Arduino core's prebuilt libraries having
-  `CONFIG_APP_ROLLBACK_ENABLE` set (it is in the pinned version).
+- **Watchdog:** Die Web-/OTA-Schleife und der DNS-Task müssen sich jeweils innerhalb von
+  30 s melden, sonst startet der Chip neu. Ein blockierender Download oder Upload der
+  Blockliste füttert ihn weiter.
+- **WiFi-Ausfall:** Bleibt das WiFi 5 Minuten lang weg, startet das Gerät neu (und fällt,
+  wenn es sich weiterhin nicht verbinden kann, auf das Setup-Portal zurück).
+- **OTA-Rollback:** Ein per OTA geflashtes Firmware-Image (Dashboard oder `espota`) bleibt
+  *pending*, bis das Gerät 60 s lang WiFi hatte. Stürzt es ab, hängt oder erreicht nie das
+  WiFi, kehrt der Bootloader beim nächsten Reset zum vorherigen Image zurück. Per USB
+  geflashte Images sind nicht betroffen. Das setzt voraus, dass in den vorkompilierten
+  Bibliotheken des Arduino-Cores `CONFIG_APP_ROLLBACK_ENABLE` gesetzt ist (in der
+  gepinnten Version der Fall).
 
-## Use it
+## Verwendung
 
-Point a device's DNS at the box's IP, or add it as a **secondary resolver** behind
-your main DNS.
+Stelle bei einem Gerät den DNS auf die IP des Geräts ein, oder füge es als **sekundären
+Resolver** hinter Deinem Haupt-DNS hinzu.
 
-**Upstream resolver:** allowed lookups go to Quad9 by default. You can change it under
-**UPSTREAM DNS** on the dashboard (presets, any IPv4, or "use router's DNS"). Keep a public
-resolver if this box is the *backup* for a Pi-hole/AdGuard your router hands out, because
-forwarding to it would fail exactly when the backup is needed. (From China, AliDNS
-`223.5.5.5` is much faster than Quad9; see #47.)
+**Upstream-Resolver:** Erlaubte Abfragen gehen standardmäßig an Quad9. Du kannst das im
+Dashboard unter **UPSTREAM DNS** ändern (Presets, beliebige IPv4 oder „DNS des Routers
+verwenden“). Behalte einen öffentlichen Resolver, wenn dieses Gerät das *Backup* für einen
+Pi-hole/AdGuard ist, den Dein Router verteilt, denn die Weiterleitung dorthin würde genau
+dann scheitern, wenn das Backup gebraucht wird. (Aus China ist AliDNS `223.5.5.5` deutlich
+schneller als Quad9; siehe #47.)
 
-**How forwarding works:** allowed lookups are forwarded without blocking the main
-loop, and DNS runs in its own FreeRTOS task, so a slow web client can never stall it
-(shared state is guarded by one mutex). Up to 16 queries (`MAX_PENDING`) wait for their upstream reply at the same
-time and are matched back by a random transaction ID, question section and source
-address, so a late reply can never reach the wrong client. Answers are cached
-(32 entries, `RESP_CACHE_ENTRIES`, at most 5 minutes; NOERROR answers plus
-NODATA/NXDOMAIN that carry an SOA, using the RFC 2308 negative TTL) and served with
-their TTLs reduced by the cached age. Blocklist
-uploads and remote updates keep answering DNS while they run; only the HTTPS
-connect/handshake of a remote fetch still blocks for a few seconds. There is no
-TCP/53 fallback.
+**So funktioniert die Weiterleitung:** Erlaubte Abfragen werden weitergeleitet, ohne die
+Hauptschleife zu blockieren, und DNS läuft in einem eigenen FreeRTOS-Task, sodass ein
+langsamer Web-Client es nie ausbremsen kann (gemeinsamer Zustand ist durch einen Mutex
+geschützt). Bis zu 16 Anfragen (`MAX_PENDING`) warten gleichzeitig auf ihre Upstream-Antwort
+und werden über eine zufällige Transaktions-ID, die Question-Section und die
+Quelladresse zugeordnet, sodass eine verspätete Antwort nie den falschen Client erreichen
+kann. Antworten werden gecacht (32 Einträge, `RESP_CACHE_ENTRIES`, höchstens 5 Minuten;
+NOERROR-Antworten sowie NODATA/NXDOMAIN mit SOA, unter Verwendung der negativen TTL nach
+RFC 2308) und mit um das Cache-Alter reduzierten TTLs ausgeliefert. Blocklisten-Uploads
+und Remote-Updates beantworten DNS weiter, während sie laufen; nur der HTTPS-
+Connect/Handshake eines Remote-Abrufs blockiert noch für einige Sekunden. Einen
+TCP/53-Fallback gibt es nicht.
 
-**Per-client limits:** each client gets a token bucket (`RATE_QPS`=100 queries/s sustained,
-`RATE_BURST`=300) and may hold at most half of the pending-query table (`MAX_PENDING / 2`).
-Excess queries are dropped; the dashboard counts them as *Rate-limited*. A router or another
-DNS forwarder that relays your whole LAN through this box counts as one client, so raise the
-limits (`build_flags`) if that is your setup.
+**Limits pro Client:** Jeder Client bekommt einen Token Bucket (`RATE_QPS`=100 Anfragen/s
+dauerhaft, `RATE_BURST`=300) und darf höchstens die Hälfte der Pending-Tabelle belegen
+(`MAX_PENDING / 2`). Überzählige Anfragen werden verworfen; das Dashboard zählt sie als
+*Rate-limited*. Ein Router oder anderer DNS-Forwarder, der Dein gesamtes LAN über dieses
+Gerät leitet, zählt als ein Client; erhöhe in dem Fall die Limits (`build_flags`).
 
-**Secondary resolver (failover):** optionally set a second upstream on the dashboard.
-A query that gets no reply within 0.8 s is also sent to it (as a plain query without
-EDNS). After 3 such failovers in a row the box assumes the primary is down and sends
-every new query to both until the primary answers again.
+**Sekundärer Resolver (Failover):** Optional kannst Du im Dashboard einen zweiten Upstream
+setzen. Eine Anfrage, die innerhalb von 0,8 s keine Antwort erhält, wird zusätzlich dorthin
+gesendet (als einfache Anfrage ohne EDNS). Nach 3 solchen Failovers in Folge geht das Gerät
+davon aus, dass der primäre Upstream ausgefallen ist, und sendet jede neue Anfrage an
+beide, bis der primäre wieder antwortet.
 
-**Who may ask:** only clients with a private source address (10/8, 172.16/12,
-192.168/16, 169.254/16, 127/8 and 100.64/10 for CGNAT/Tailscale) are answered; everything
-else is dropped silently. This keeps the box from becoming an open resolver if port 53 is
-ever forwarded from the WAN. Clients behind a routed VLAN with public addresses would be
-dropped too.
+**Wer fragen darf:** Nur Clients mit privater Quelladresse (10/8, 172.16/12, 192.168/16,
+169.254/16, 127/8 und 100.64/10 für CGNAT/Tailscale) werden beantwortet; alles andere wird
+stillschweigend verworfen. Das verhindert, dass das Gerät zum offenen Resolver wird, falls
+Port 53 je aus dem WAN weitergeleitet wird. Clients hinter einem gerouteten VLAN mit
+öffentlichen Adressen würden ebenfalls verworfen.
 
-**IPv6:** this resolver answers over IPv4. If your router also advertises an IPv6 DNS
-server (RDNSS/DHCPv6), devices may use that and bypass the blocker, so turn it off or point
-it elsewhere on the router.
+**IPv6:** Dieser Resolver antwortet über IPv4. Wenn Dein Router zusätzlich einen
+IPv6-DNS-Server ankündigt (RDNSS/DHCPv6), nutzen Geräte diesen möglicherweise und umgehen
+den Blocker; schalte das am Router aus oder verweise es woandershin.
 
 Test:
 
 ```bash
-dig @<device-ip> doubleclick.net   # -> 0.0.0.0  (blocked)
-dig @<device-ip> github.com        # -> real IP  (forwarded)
+dig @<device-ip> doubleclick.net   # -> 0.0.0.0  (blockiert)
+dig @<device-ip> github.com        # -> echte IP (weitergeleitet)
 ```
 
-## Gotchas (learned the hard way)
+## Stolperfallen (schmerzhaft gelernt)
 
-- **PlatformIO needs Python 3.10-3.14.** With a newer system Python (e.g. 3.15 from
-  Homebrew) `pio run` stops with "Python version must be ..."; use the venv of the
-  PlatformIO extension (`~/.platformio/penv/bin/pio`) or a supported Python.
-- DNS clients add an **EDNS OPT** record; a blocked reply must contain only the
-  question + answer (ANCOUNT=1, NSCOUNT=ARCOUNT=0) or it's malformed.
-
-## Done / how it could grow
-
-- ✅ Web dashboard — per-client block/allow counts, ban a client, add custom domains
-- ✅ mDNS (`acme-dns.local`) for discovery
-- ✅ OTA — firmware + blocklist update over WiFi, plus scheduled remote blocklist pulls
-- ✅ Captive-portal WiFi setup (no hardcoded creds)
-- ✅ Weekly blocklist release + validated updates (a bad download never replaces a working list)
-- ✅ Configurable upstream resolver
-- ✅ Secondary upstream (failover), negative answer caching, LAN-only clients, dashboard counters (cache hits, timeouts, failovers)
-- ✅ ESP32-only: DNS in its own task, task watchdog (30 s) and reboot after 5 min without WiFi, automatic rollback of an OTA image that does not reach WiFi, per-client rate limit, dashboard login throttle
-- ⬜ One-click browser web-installer (built in `docs/`, needs hosting again)
-- ✅ DNS answer cache + non-blocking forwarding (#40, #47)
-- ⬜ Smaller on-flash format (#3/#21): 3-byte suffixes, ~40% more domains per MB
-- ⬜ Act as the DHCP server (hand itself out as DNS) for true plug-and-play
+- **PlatformIO braucht Python 3.10–3.14.** Mit einem neueren System-Python (z. B. 3.15 von
+  Homebrew) bricht `pio run` mit „Python version must be ...“ ab; nutze das venv der
+  PlatformIO-Extension (`~/.platformio/penv/bin/pio`) oder ein unterstütztes Python.
+- DNS-Clients hängen einen **EDNS-OPT**-Record an; eine blockierte Antwort darf nur
+  Question + Answer enthalten (ANCOUNT=1, NSCOUNT=ARCOUNT=0), sonst ist sie fehlerhaft.

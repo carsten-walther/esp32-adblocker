@@ -1,10 +1,25 @@
 #!/usr/bin/env python3
-"""Preprocess hosts/domain blocklists into a sorted truncated-FNV-1a hash blob
-for the ad-blocker firmware. Hashes live in flash and are binary-searched on the
+"""Preprocess hosts/domain blocklists into a bucketed truncated-FNV-1a hash blob
+for the ad-blocker firmware. Hashes live in flash and are looked up on the
 device, so no PSRAM is needed.
 
 HASH_BYTES MUST match the firmware (src/main.cpp). 5 bytes (40-bit) keeps
-~0 collisions up to ~500k domains while fitting half a million in <3 MB.
+~0 collisions up to ~500k domains.
+
+File format v2 (all integers little-endian), must match src/main.cpp:
+  0   4  magic 'ADBL'
+  4   1  format version (2)
+  5   1  bytes stored per entry (3)
+  6   1  bucket bits (16): the top 16 of the 40 hash bits pick the bucket
+  7   1  reserved (0)
+  8   4  entry count
+  12  4  CRC32 (zlib) of everything after the header
+  16  3*(65536+1)  bucket table: index of the first entry of each bucket, plus the
+                   total count as the end marker (24-bit, so max 2^24-1 entries)
+  ..  3*count      the low 24 bits of each hash, ascending within its bucket
+Compared to the old flat 5-byte format this saves 2 bytes per entry for a fixed
+~192 KB table: smaller from ~98k entries on (default list ~112k: slightly smaller,
+250k: ~24 %, 537k: ~33 %).
 
 Usage: build_blocklist.py [out.bin] [src ...]
   src = local file or URL. With none given, downloads a balanced daily-driver set
@@ -17,10 +32,19 @@ Usage: build_blocklist.py [out.bin] [src ...]
       https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/ultimate-onlydomains.txt
 """
 import re
-import sys, os, math, urllib.request
+import sys, os, urllib.request, zlib
 
 HASH_BYTES = 5                          # 40-bit hashes -- must match firmware
 MASK = (1 << (HASH_BYTES * 8)) - 1
+MAGIC = b'ADBL'                         # container format -- must match firmware
+VERSION = 2
+SUFFIX_BYTES = 3                        # stored per entry
+SUFFIX_BITS = SUFFIX_BYTES * 8
+SUFFIX_MASK = (1 << SUFFIX_BITS) - 1
+BUCKET_BITS = HASH_BYTES * 8 - SUFFIX_BITS
+BUCKETS = 1 << BUCKET_BITS
+HEADER_BYTES = 16
+TABLE_BYTES = (BUCKETS + 1) * 3
 FNV_OFFSET = 0xcbf29ce484222325
 FNV_PRIME  = 0x100000001b3
 U64 = (1 << 64) - 1
@@ -45,6 +69,26 @@ def fnv(b: bytes) -> int:
     for c in b:
         h = ((h ^ c) * FNV_PRIME) & U64
     return h & MASK                      # truncate to HASH_BYTES
+
+def pack(hashes) -> bytes:
+    """hashes: sorted, unique HASH_BYTES-wide ints -> v2 blocklist file contents."""
+    n = len(hashes)
+    if n >= 1 << 24:
+        raise ValueError(f'{n:,} entries do not fit the 24-bit bucket offsets')
+    counts = [0] * BUCKETS
+    for h in hashes:
+        counts[h >> SUFFIX_BITS] += 1
+    table = bytearray()
+    start = 0
+    for c in counts:
+        table += start.to_bytes(3, 'little')
+        start += c
+    table += start.to_bytes(3, 'little')
+    payload = b''.join((h & SUFFIX_MASK).to_bytes(SUFFIX_BYTES, 'little') for h in hashes)
+    body = bytes(table) + payload
+    header = (MAGIC + bytes([VERSION, SUFFIX_BYTES, BUCKET_BITS, 0]) + n.to_bytes(4, 'little')
+              + (zlib.crc32(body) & 0xffffffff).to_bytes(4, 'little'))
+    return header + body
 
 def norm(d: str) -> str:
     d = d.strip().lower().lstrip('*').lstrip('.').rstrip('.')
@@ -113,16 +157,16 @@ def main():
     hashes = sorted(fnv(d.encode()) for d in domains)
     collisions = len(hashes) - len(set(hashes))
     uniq = sorted(set(hashes))                       # one entry per distinct hash
+    blob = pack(uniq)
     with open(out, 'wb') as f:
-        for h in uniq:
-            f.write(h.to_bytes(HASH_BYTES, 'little'))
+        f.write(blob)
 
-    n, size = len(uniq), len(uniq) * HASH_BYTES
+    n, size = len(uniq), len(blob)
     print(f'source domains   : {len(domains):,}')
-    print(f'hash entries     : {n:,}  ({HASH_BYTES}-byte / {HASH_BYTES*8}-bit)')
+    print(f'hash entries     : {n:,}  ({HASH_BYTES*8}-bit hashes, {SUFFIX_BYTES} bytes stored + {BUCKET_BITS}-bit bucket)')
     print(f'collisions       : {collisions}  (domains sharing a hash -> over-block)')
     print(f'flash blob       : {size:,} bytes  ({size/1024/1024:.2f} MB)  -> {out}')
-    print(f'lookup           : ~{math.ceil(math.log2(max(n,2)))} reads/query')
+    print(f'lookup           : 2 reads/query (bucket table + bucket entries)')
 
 if __name__ == '__main__':
     main()

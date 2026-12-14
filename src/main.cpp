@@ -19,6 +19,7 @@
 #include <esp_ota_ops.h>       // OTA rollback confirmation
 #include "lwip/etharp.h"
 #include "lwip/netif.h"
+#include "blocklist_format.h"
 #include "secrets.h"   // WIFI_SSID / WIFI_PASS — used only as a FALLBACK if no creds
                        // have been provisioned via the captive portal (copy secrets.example.h)
 
@@ -38,19 +39,15 @@ static const uint16_t DNS_PORT = 53;
 static const char* BLOCKLIST_PATH = "/blocklist.bin";
 static const int HASH_BYTES = 5;
 static const uint64_t HASH_MASK = (1ULL << (HASH_BYTES * 8)) - 1;
+// Blocklist file format v2 (format, validation and lookup live in blocklist_format.h).
 // Overridable from build_flags (see platformio.ini).
-#ifndef INDEX_ENTRIES
-#define INDEX_ENTRIES 4096   // 20 KB first-level flash index
-#endif
 #ifndef CACHE_SIZE
 #define CACHE_SIZE 256       // must be power of 2
 #endif
-// MAX_RANGE must stay >= ceil(numHashes / INDEX_ENTRIES): inFlash() clamps the bucket
-// it scans to MAX_RANGE hashes, so a smaller MAX_RANGE silently misses hashes that
-// land in an overfull bucket. The default 112,556-domain list over INDEX_ENTRIES
-// buckets is ~110 hashes/bucket, so MAX_RANGE=256 has headroom.
+// Buckets with at most MAX_RANGE entries are read in one go and scanned; a larger bucket
+// (only with a badly skewed list) is binary-searched in flash instead, so no hash is missed.
 #ifndef MAX_RANGE
-#define MAX_RANGE 256        // max hashes per index bucket (fine up to ~1M hashes; flash holds far fewer)
+#define MAX_RANGE 256
 #endif
 
 // ---- globals ----
@@ -60,12 +57,11 @@ File blocklist;
 uint32_t numHashes = 0, totalBlocked = 0, totalAllowed = 0;
 uint8_t buf[1536];   // fits any non-fragmented UDP reply (EDNS answers can exceed 512)
 
-// first-level flash index (sorted sample hashes) + small direct-mapped cache
-static uint8_t blIndex[INDEX_ENTRIES][HASH_BYTES];
+// small direct-mapped cache in front of the flash lookup
 static uint8_t cacheKey[CACHE_SIZE][HASH_BYTES];
 static uint8_t cacheRes[CACHE_SIZE];
 static uint8_t cacheValid[CACHE_SIZE];
-static uint8_t rangeBuf[MAX_RANGE * HASH_BYTES];
+static uint8_t rangeBuf[MAX_RANGE * bl::SUFFIX_BYTES];
 
 #ifndef MAX_CLIENTS
 #define MAX_CLIENTS 96
@@ -150,66 +146,40 @@ static uint64_t fnv40(const char* s, size_t n) {
   for (size_t i = 0; i < n; i++) { h ^= (uint8_t)s[i]; h *= 0x100000001b3ULL; }
   return h & HASH_MASK;
 }
-static inline uint64_t unpackHash(const uint8_t* b) {
-  uint64_t v = 0;
-  for (int k = 0; k < HASH_BYTES; k++) v |= (uint64_t)b[k] << (8 * k);
-  return v;
-}
 static inline void packHash(uint64_t h, uint8_t* b) {
   for (int k = 0; k < HASH_BYTES; k++) { b[k] = (uint8_t)h; h >>= 8; }
 }
 
-static void buildFlashIndex() {
-  if (!blocklist || numHashes == 0) return;
-  for (int i = 0; i < INDEX_ENTRIES; i++) {
-    uint32_t pos = (uint32_t)((uint64_t)i * (numHashes - 1) / (INDEX_ENTRIES - 1));
-    blocklist.seek((uint32_t)pos * HASH_BYTES);
-    blocklist.read(blIndex[i], HASH_BYTES);
-  }
+// Opens the live list and reads its header. A missing file or an old (5-byte, headerless)
+// list leaves numHashes at 0, i.e. forwarding without blocking, until a v2 list is uploaded.
+// The CRC is checked when a list is uploaded/fetched, not at every boot.
+static bool blocklistBad = false;   // a list file exists but is not a readable v2 list (shown on the dashboard)
+static void openBlocklist() {
+  numHashes = 0; blocklistBad = false;
+  blocklist = LittleFS.open(BLOCKLIST_PATH, "r");
   for (int i = 0; i < CACHE_SIZE; i++) cacheValid[i] = 0;
+  if (!blocklist) return;
+  uint8_t hd[bl::HEADER_BYTES]; uint32_t n = 0;
+  if (blocklist.read(hd, sizeof(hd)) == sizeof(hd) && bl::headerOk(hd, blocklist.size(), n)) numHashes = n;
+  else {
+    blocklistBad = true;
+    Serial.println("blocklist: not a v2 list (old 5-byte format?) - blocking is off until a new list is uploaded");
+  }
 }
 
+// Reads at an absolute file offset, for bl::contains().
+struct FlashReader {
+  bool read(uint32_t ofs, uint8_t* dst, size_t n) { blocklist.seek(ofs); return blocklist.read(dst, n) == n; }
+};
 static bool inFlash(uint64_t h) {
-  if (numHashes == 0) return false;
-  uint64_t first = unpackHash(blIndex[0]);
-  uint64_t last  = unpackHash(blIndex[INDEX_ENTRIES - 1]);
-  if (h < first || h > last) return false;
-
-  int lo = 0, hi = INDEX_ENTRIES - 2, seg = 0;
-  while (lo <= hi) {
-    int mid = (lo + hi) >> 1;
-    uint64_t midv = unpackHash(blIndex[mid]);
-    if (midv < h) {
-      seg = mid;
-      lo = mid + 1;
-    } else if (midv > h) {
-      hi = mid - 1;
-    } else {
-      return true;
-    }
-  }
-
-  uint32_t startPos = (uint32_t)((uint64_t)seg * (numHashes - 1) / (INDEX_ENTRIES - 1));
-  uint32_t endPos   = (uint32_t)((uint64_t)(seg + 1) * (numHashes - 1) / (INDEX_ENTRIES - 1));
-  if (endPos >= numHashes) endPos = numHashes - 1;
-  uint32_t rangeCount = endPos - startPos + 1;
-  if (rangeCount > (uint32_t)MAX_RANGE) rangeCount = MAX_RANGE;
-
-  blocklist.seek((uint32_t)startPos * HASH_BYTES);
-  blocklist.read(rangeBuf, (uint32_t)rangeCount * HASH_BYTES);
-
-  for (uint32_t i = 0; i < rangeCount; i++) {
-    uint64_t v = unpackHash(rangeBuf + i * HASH_BYTES);
-    if (v == h) return true;
-    if (v > h) break;
-  }
-  return false;
+  FlashReader rd;
+  return bl::contains(rd, numHashes, h, rangeBuf, MAX_RANGE);
 }
 
 static bool inCustom(uint64_t h) { for (int i = 0; i < numCustom; i++) if (customHash[i] == h) return true; return false; }
 
 // Only flash results are cached: the flash list only changes via reopenBlocklist(), which
-// rebuilds the index and clears the cache. Custom domains change at runtime, so they're
+// clears the cache. Custom domains change at runtime, so they're
 // checked uncached (a short linear scan) to avoid serving stale answers.
 static bool isBlockedHash(uint64_t h) {
   if (inCustom(h)) return true;
@@ -711,7 +681,7 @@ static void handleStats() {
              ",\"cachehit\":" + statCacheHit + ",\"uptimeout\":" + statTimeout + ",\"failover\":" + statFailover +
              ",\"tablefull\":" + statTableFull + ",\"foreign\":" + statForeign + ",\"ratelimited\":" + statRateLimited + ",\"logon\":" + (logOn ? "true" : "false") +
              ",\"upurl\":\"" + jesc(updateUrl) + "\",\"upiv\":" + updateIntervalH + ",\"upstat\":\"" + jesc(updateStatus) + "\"" +
-             ",\"blocking\":" + (blockingOn ? "true" : "false") +
+             ",\"blocking\":" + (blockingOn ? "true" : "false") + ",\"blbad\":" + (blocklistBad ? "true" : "false") +
              ",\"resumeIn\":" + (uint32_t)(!blockingOn && resumeAt ? (resumeAt - millis()) / 1000 : 0) +
              ",\"defcreds\":" + ((strcmp(WEB_PASS, "CHANGE_ME_WEB_PASSWORD") == 0 || strcmp(OTA_PASS, "CHANGE_ME_OTA_PASSWORD") == 0) ? "true" : "false") +
              ",\"clients\":[";
@@ -796,9 +766,7 @@ static void handleBan() {
 // no blocking) until the next good update.
 static void reopenBlocklist() {
   Lock l;
-  blocklist = LittleFS.open(BLOCKLIST_PATH, "r");
-  numHashes = blocklist ? blocklist.size() / HASH_BYTES : 0;
-  buildFlashIndex();
+  openBlocklist();
 }
 static size_t fsFree() {
   return LittleFS.totalBytes() - LittleFS.usedBytes();
@@ -817,26 +785,30 @@ static void beginBlocklistSwap(size_t expected) {    // expected = incoming size
   Serial.printf("[swap] incoming ~%u B, free %u B -> %s\n", (unsigned)expected, (unsigned)fsFree(),
                 swapKeptLive ? "keeping live list during update" : "freed live list first");
 }
-// Valid = non-empty, whole 5-byte entries, complete (if the size was announced), and
-// strictly ascending. The ordering check rejects HTML error pages, other forks' formats
-// and corrupted files, which the old "size % 5 == 0" test let through.
+// Valid = v2 header, exact size for the announced entry count, complete (if the size was
+// announced), a sane bucket table (starts at 0, never decreases, ends at the count) and a
+// matching CRC32 over table + entries. The magic/version check rejects HTML error pages,
+// other forks' formats and old 5-byte lists. Order within a bucket is covered by the CRC
+// only, since tools/build_blocklist.py is the sole producer.
 static bool validBlocklistFile(const char* path, size_t expectSize, String& why) {
   File f = LittleFS.open(path, "r");
   if (!f) { why = "missing"; return false; }
   size_t sz = f.size();
-  if (!sz || sz % HASH_BYTES) { f.close(); why = "size " + String((unsigned)sz) + " not a multiple of 5"; return false; }
   if (expectSize && sz != expectSize) { f.close(); why = "truncated (" + String((unsigned)sz) + "/" + String((unsigned)expectSize) + " B)"; return false; }
-  uint8_t b[HASH_BYTES * 100]; uint64_t prev = 0; bool first = true; size_t idx = 0;
-  while (f.available()) {
-    int n = f.read(b, sizeof(b)); if (n <= 0) break;
-    wdtFeed();
-    for (int k = 0; k + HASH_BYTES <= n; k += HASH_BYTES, idx++) {
-      uint64_t v = unpackHash(b + k);
-      if (!first && v <= prev) { f.close(); why = "not a sorted blocklist (entry " + String((unsigned)idx) + ")"; return false; }
-      prev = v; first = false;
-    }
+  uint8_t hd[bl::HEADER_BYTES]; uint32_t n = 0;
+  if (f.read(hd, sizeof(hd)) != sizeof(hd) || !bl::headerOk(hd, sz, n)) {
+    f.close(); why = "not a v2 blocklist (header or size mismatch; old 5-byte list?)"; return false;
   }
-  f.close(); return true;
+  bl::Check chk(n);
+  uint8_t b[300];
+  while (f.available()) {
+    int len = f.read(b, sizeof(b)); if (len <= 0) break;
+    wdtFeed();
+    if (!chk.feed(b, len)) { f.close(); why = "corrupt bucket table (entry " + String((unsigned)chk.entry) + ")"; return false; }
+  }
+  f.close();
+  if (const char* r = chk.finish(sz, bl::le32(hd + 12))) { why = String(r) + " (" + String((unsigned)chk.total) + " B read)"; return false; }
+  return true;
 }
 static bool commitNewBlocklist(size_t expectSize, String& why) {   // /blocklist.new -> live
   bool ok = validBlocklistFile("/blocklist.new", expectSize, why);   // slow, runs without the lock
@@ -1085,12 +1057,8 @@ void setup() {
   Serial.begin(115200); delay(300);
   Serial.println("\n[acme-dns] booting");
   if (!LittleFS.begin(true)) Serial.println("LittleFS FAILED");
-  blocklist = LittleFS.open(BLOCKLIST_PATH, "r");
-  if (blocklist) {
-    numHashes = blocklist.size() / HASH_BYTES;
-    Serial.printf("blocklist: %u domains\n", numHashes);
-    buildFlashIndex();
-  }
+  openBlocklist();
+  if (numHashes) Serial.printf("blocklist: %u domains\n", numHashes);
   loadCustom(); loadBanned(); loadUpdateCfg(); upstreamLoad(); upstream2Load();
   Serial.printf("custom: %d, banned: %d\n", numCustom, numBanned);
   Serial.printf("[mem] free heap %u bytes\n", (unsigned)ESP.getFreeHeap());
@@ -1145,6 +1113,7 @@ void setup() {
   web.on("/resume", []() { if (!requireAuth()) return; { Lock l; blockingOn = true; resumeAt = 0; } web.send(200, "text/plain", "resumed"); });
   web.on("/forgetwifi", []() { if (!requireAuth()) return; web.send(200, "text/plain", "cleared — rebooting into setup portal");
     prefs.begin("wifi", false); prefs.clear(); prefs.end(); delay(500); ESP.restart(); });
+  web.on("/restart", []() { if (!requireAuth()) return; web.send(200, "text/plain", "restarting"); delay(500); ESP.restart(); });
   web.on("/upload", HTTP_POST, handleUploadDone, handleUpload);      // blocklist OTA (auth inside handleUpload)
   web.on("/update", HTTP_POST, handleFwUpdateDone, handleFwUpload);  // firmware OTA (auth inside handleFwUpload)
   web.on("/fetchnow", []() { if (!requireAuth()) return; fetchBlocklist(updateUrl); web.send(200, "text/plain", updateStatus); });
