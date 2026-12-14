@@ -1,0 +1,47 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Blocklist builder and the firmware's blocklist code (src/blocklist_format.h, compiled
+      # with the runner's g++ by tools/test_blocklist_format.py).
+      - name: Run tests
+        run: |
+          python3 tools/test_build_blocklist.py
+          python3 tools/test_blocklist_format.py
+
+      # The platform and framework downloads are large; cache them between runs.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ hashFiles('platformio.ini') }}
+
+      - name: Install PlatformIO
+        run: pip install -U platformio
+
+      # src/secrets.h is gitignored; the example values are enough to compile.
+      - name: Build firmware
+        run: |
+          cp src/secrets.example.h src/secrets.h
+          set -o pipefail
+          pio run -e esp32dev 2>&1 | tee build.log
+
+      # Fail before the firmware outgrows its OTA slot (1,376,256 bytes): a larger image can
+      # no longer be flashed over the air. Currently ~87 %.
+      - name: Check flash usage
+        run: |
+          pct=$(grep -oE 'Flash:.*\] +[0-9.]+%' build.log | grep -oE '[0-9.]+%$' | tr -d '%')
+          echo "Flash usage: ${pct}%"
+          awk -v p="$pct" 'BEGIN { exit !(p != "" && p+0 <= 95) }' || { echo "::error::Flash usage ${pct}% is over the 95% limit"; exit 1; }
