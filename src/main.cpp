@@ -900,6 +900,13 @@ static void saveUpdateCfg() {
 static bool fetchBlocklist(String url) {
   url.trim(); if (!url.length()) { updateStatus = "no url set"; return false; }
   Serial.printf("[remote] GET %s\n", url.c_str());
+  // The HTTP client resolves names with the DHCP-provided DNS, which may be unreachable (a router
+  // without a DNS proxy) or this box itself. Use the configured upstream resolvers for the download.
+  // Set on every fetch: a DHCP lease renewal can put the DHCP servers back.
+  Serial.printf("[remote] DHCP DNS servers: %s, %s\n", WiFi.dnsIP(0).toString().c_str(), WiFi.dnsIP(1).toString().c_str());
+  { IPAddress u1, u2; { Lock l; u1 = upstreamDns; u2 = upstream2; }
+    WiFi.setDNS(u1, usableResolver(u2) ? u2 : u1);
+    Serial.printf("[remote] resolving with %s\n", u1.toString().c_str()); }
   WiFiClientSecure cs;
   cs.setInsecure();                // blocklist isn't secret -> skip cert pinning
   WiFiClient cl;
@@ -908,7 +915,12 @@ static bool fetchBlocklist(String url) {
   bool https = url.startsWith("https");
   if (!(https ? http.begin(cs, url) : http.begin(cl, url))) { updateStatus = "begin failed"; return false; }
   int code = http.GET();
-  if (code != HTTP_CODE_OK) { http.end(); updateStatus = "HTTP " + String(code); Serial.printf("[remote] %s\n", updateStatus.c_str()); return false; }
+  if (code != HTTP_CODE_OK) {
+    http.end(); updateStatus = "HTTP " + String(code);
+    if (code < 0) updateStatus += " (" + HTTPClient::errorToString(code) + ")";   // transport error, e.g. connection refused
+    Serial.printf("[remote] %s, free heap %u, largest block %u\n", updateStatus.c_str(), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+    return false;
+  }
   int len = http.getSize();
   beginBlocklistSwap(len > 0 ? (size_t)len : 0);
   File f = LittleFS.open("/blocklist.new", "w");
