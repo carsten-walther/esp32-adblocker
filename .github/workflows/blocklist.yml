@@ -1,0 +1,54 @@
+name: blocklist
+
+# Builds the default blocklist (tools/build_blocklist.py) every week and publishes it as the
+# asset of a rolling release tagged "blocklist". Point the device's "Automatic update" URL at
+#   https://github.com/<owner>/<repo>/releases/download/blocklist/blocklist.bin
+# GitHub pauses scheduled workflows after 60 days without repository activity; run this
+# workflow manually (Actions tab) to re-enable it.
+on:
+  schedule:
+    - cron: '17 3 * * 1'   # Mondays 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write          # create/update the release
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Fails if a source cannot be downloaded (the builder never silently shrinks the list).
+      - name: Build blocklist
+        run: python3 tools/build_blocklist.py blocklist.bin
+
+      # Never publish a broken or oversized list. The device keeps the old list while a new one
+      # is validated only if the filesystem (1,376,256 bytes) holds both copies, so the file must
+      # stay well below half of it; 680,000 bytes is the limit used here.
+      - name: Check blocklist
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          data = open('blocklist.bin', 'rb').read()
+          count = int.from_bytes(data[8:12], 'little')
+          print(f'{len(data):,} bytes, {count:,} entries')
+          ok = data[:4] == b'ADBL' and data[4] == 2 and count >= 50000 and len(data) <= 680000
+          sys.exit(0 if ok else 'blocklist check failed (magic/version, at least 50,000 entries, at most 680,000 bytes)')
+          PY
+
+      - name: Publish release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view blocklist >/dev/null 2>&1; then
+            gh release upload blocklist blocklist.bin --clobber
+          else
+            gh release create blocklist blocklist.bin --prerelease \
+              --title "Blocklist (rolling)" \
+              --notes "Weekly blocklist build for the device's Automatic update. The asset is replaced on every run."
+          fi
