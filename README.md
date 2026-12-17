@@ -15,6 +15,36 @@ Anfrage ──▶ Domain extrahieren ──▶ FNV-1a-Hash (+ übergeordnete Suf
              └─ kein Treffer ──▶ an Upstream-Resolver weiterleiten, Antwort zurückgeben
 ```
 
+Der ESP32 sitzt **nur im DNS-Pfad**: Die eigentlichen Web-Aufrufe (HTTP/HTTPS) laufen weiterhin direkt zwischen Client und Router, der ESP32 sieht nur die kleinen DNS-Pakete (UDP, meist unter 100 Byte).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant E as ESP32 (DNS Shield)
+    participant U as Upstream-DNS (z. B. Quad9)
+    participant R as Router
+    participant W as Webserver
+
+    C->>E: DNS-Anfrage: "ads.example.com"?
+    alt Domain steht in der Blockliste
+        E-->>C: 0.0.0.0 (Sinkhole)
+        Note over C,W: Kein Verbindungsaufbau, die Werbung wird nie geladen
+    else Antwort liegt im Cache
+        E-->>C: Gespeicherte Antwort (TTL reduziert)
+    else Domain erlaubt, nicht im Cache
+        E->>U: Anfrage weiterleiten (neue Transaktions-ID)
+        U-->>E: Antwort mit IP-Adresse
+        E-->>C: Antwort an den Client (und im Cache ablegen)
+    end
+
+    opt Domain wurde aufgelöst
+        C->>R: HTTP/HTTPS-Verkehr direkt zur IP
+        R->>W: Weiterleitung ins Internet
+        W-->>C: Webseite (am ESP32 vorbei)
+    end
+```
+
 ## Warum das interessant ist
 
 Die meisten ESP32-DNS-Sinkholes laden die Blockliste (Domain-*Strings*) in den RAM und
@@ -335,6 +365,32 @@ verwenden“). Behalte einen öffentlichen Resolver, wenn dieses Gerät das *Bac
 Pi-hole/AdGuard ist, den Dein Router verteilt, denn die Weiterleitung dorthin würde genau
 dann scheitern, wenn das Backup gebraucht wird. (Aus China ist AliDNS `223.5.5.5` deutlich
 schneller als Quad9; siehe #47.)
+
+**Entscheidungsweg einer Anfrage:**
+
+```mermaid
+flowchart TD
+    A([DNS-Anfrage<br/>UDP Port 53]) --> B{Quelladresse<br/>privat?}
+    B -- nein --> X1([verworfen<br/>kein offener Resolver])
+    B -- ja --> C{Rate-Limit<br/>überschritten?}
+    C -- ja --> X2([verworfen<br/>Dashboard: Rate-limited])
+    C -- nein --> D{Client gebannt oder<br/>Domain in Blockliste?}
+
+    D -- ja --> S([Antwort 0.0.0.0<br/>rote LED])
+    D -- nein --> E{Antwort im<br/>Cache?}
+
+    E -- ja --> K([Antwort aus Cache<br/>grüne LED])
+    E -- nein --> F{Client hat schon<br/>8 Anfragen offen?}
+
+    F -- ja --> X3([verworfen<br/>Client wiederholt])
+    F -- nein --> G[An Upstream senden<br/>Pending-Tabelle, max. 16 gleichzeitig<br/>nach 0,8 s zusätzlich an 2. Upstream,<br/>falls konfiguriert]
+    G --> H{Antwort innerhalb<br/>von 3 s?}
+    H -- nein --> X4([Timeout<br/>Client wiederholt])
+    H -- ja --> I[Transaktions-ID, Question<br/>und Absender prüfen]
+
+    I --> M[Antwort cachen<br/>max. 5 Minuten]
+    M --> N([Antwort an Client<br/>grüne LED])
+```
 
 **So funktioniert die Weiterleitung:** Erlaubte Abfragen werden weitergeleitet, ohne die
 Hauptschleife zu blockieren, und DNS läuft in einem eigenen FreeRTOS-Task, sodass ein
