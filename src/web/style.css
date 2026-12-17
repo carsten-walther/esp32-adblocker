@@ -54,7 +54,7 @@ code {
 
 .wrap {
     padding: 0 20px;
-    max-width: 960px;
+    max-width: 1200px;
     margin: auto
 }
 
@@ -102,6 +102,11 @@ nav button.on {
     color: var(--fg);
     font-weight: 600;
     border-color: var(--accent)
+}
+
+nav button.lang {
+    margin-left: auto;
+    font-size: 13px
 }
 
 section {
@@ -318,7 +323,8 @@ input:focus, select:focus, button:focus-visible {
 #blockbar {
     display: flex;
     align-items: center;
-    gap: 14px;
+    flex-wrap: wrap;
+    gap: 10px 14px;
     margin-top: 20px;
     padding: 16px 20px;
     background: var(--card);
@@ -341,6 +347,18 @@ input:focus, select:focus, button:focus-visible {
 @media (max-width: 560px) {
     .wrap {
         padding: 0 14px
+    }
+
+    /* status text takes the first line, the pause controls wrap below it */
+    #blockstate {
+        flex: 1 1 calc(100% - 40px) !important;
+        min-width: 0;
+        overflow-wrap: anywhere
+    }
+
+    #pausedur {
+        min-width: 0;
+        max-width: 100%
     }
 
     .panel {

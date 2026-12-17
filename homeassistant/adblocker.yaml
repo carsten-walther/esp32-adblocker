@@ -1,0 +1,140 @@
+# Home Assistant package for Adblocker Shield (REST, no add-on needed).
+#
+# Setup:
+#   1. Copy this file to <config>/packages/adblocker.yaml and enable packages in configuration.yaml:
+#        homeassistant:
+#          packages: !include_dir_named packages
+#   2. Replace 192.0.2.10 below (3 places) with the device's IP. Give the device a DHCP
+#      reservation; do not rely on adblocker.local, mDNS often does not resolve inside HA.
+#   3. Add to secrets.yaml (the same WEB_USER / WEB_PASS as in the firmware's secrets.h):
+#        adblocker_user: "<WEB_USER>"
+#        adblocker_password: "<WEB_PASS>"
+#   4. Restart Home Assistant (or reload REST, REST commands and template entities).
+#
+# Notes:
+#   - Wrong credentials: 5 failed logins in a row lock the polling IP out for 60 s (HTTP 429).
+#   - The device answers /pause and /resume only with the header X-Requested-With: adblocker and
+#     valid credentials; reading /stats.json needs only the credentials.
+#   - Pausing blocking affects the whole network, not just one client.
+
+rest:
+  - resource: http://adblocker.local/stats.json
+    authentication: basic
+    username: !secret adblocker_user
+    password: !secret adblocker_password
+    scan_interval: 30
+    timeout: 10
+    binary_sensor:
+      - name: "Adblocker blocking active"
+        unique_id: adblocker_blocking_active
+        value_template: "{{ 'on' if value_json.blocking else 'off' }}"
+      - name: "Adblocker default credentials"
+        unique_id: adblocker_default_credentials
+        device_class: problem
+        value_template: "{{ 'on' if value_json.defcreds else 'off' }}"
+    sensor:
+      - name: "Adblocker blocked queries"
+        unique_id: adblocker_blocked
+        value_template: "{{ value_json.blocked }}"
+        state_class: total_increasing
+      - name: "Adblocker allowed queries"
+        unique_id: adblocker_allowed
+        value_template: "{{ value_json.allowed }}"
+        state_class: total_increasing
+      - name: "Adblocker blocklist size"
+        unique_id: adblocker_blocklist_size
+        value_template: "{{ value_json.domains }}"
+        unit_of_measurement: "domains"
+      - name: "Adblocker clients"
+        unique_id: adblocker_clients
+        value_template: "{{ value_json.clients | length }}"
+        state_class: measurement
+      - name: "Adblocker pause remaining"
+        unique_id: adblocker_pause_remaining
+        value_template: "{{ value_json.resumeIn }}"
+        unit_of_measurement: "s"
+      - name: "Adblocker WiFi signal"
+        unique_id: adblocker_wifi_signal
+        value_template: "{{ value_json.rssi }}"
+        unit_of_measurement: "dBm"
+        device_class: signal_strength
+        state_class: measurement
+      - name: "Adblocker temperature"
+        unique_id: adblocker_temperature
+        value_template: "{{ value_json.temp }}"
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state_class: measurement
+      - name: "Adblocker free memory"
+        unique_id: adblocker_free_memory
+        value_template: "{{ value_json.heap }}"
+        unit_of_measurement: "B"
+        state_class: measurement
+      - name: "Adblocker uptime"
+        unique_id: adblocker_uptime
+        value_template: "{{ value_json.uptime }}"
+      - name: "Adblocker upstream DNS"
+        unique_id: adblocker_upstream
+        value_template: "{{ value_json.dns }}"
+      - name: "Adblocker blocklist update status"
+        unique_id: adblocker_update_status
+        value_template: "{{ value_json.upstat }}"
+      - name: "Adblocker cache hits"
+        unique_id: adblocker_cache_hits
+        value_template: "{{ value_json.cachehit }}"
+        state_class: total_increasing
+      - name: "Adblocker upstream timeouts"
+        unique_id: adblocker_upstream_timeouts
+        value_template: "{{ value_json.uptimeout }}"
+        state_class: total_increasing
+      - name: "Adblocker failovers"
+        unique_id: adblocker_failovers
+        value_template: "{{ value_json.failover }}"
+        state_class: total_increasing
+      - name: "Adblocker rate-limited queries"
+        unique_id: adblocker_rate_limited
+        value_template: "{{ value_json.ratelimited }}"
+        state_class: total_increasing
+      - name: "Adblocker non-LAN queries dropped"
+        unique_id: adblocker_foreign
+        value_template: "{{ value_json.foreign }}"
+        state_class: total_increasing
+
+rest_command:
+  # data: seconds (0 = until re-enabled), e.g. from a script or button:
+  #   action: rest_command.adblocker_pause
+  #   data: { seconds: 1800 }
+  adblocker_pause:
+    url: "http://adblocker.local/pause?s={{ seconds | default(0) | int }}"
+    authentication: basic
+    username: !secret adblocker_user
+    password: !secret adblocker_password
+    headers:
+      X-Requested-With: adblocker
+    timeout: 10
+  adblocker_resume:
+    url: "http://adblocker.local/resume"
+    authentication: basic
+    username: !secret adblocker_user
+    password: !secret adblocker_password
+    headers:
+      X-Requested-With: adblocker
+    timeout: 10
+
+template:
+  - switch:
+      - name: "Adblocker blocking"
+        unique_id: adblocker_blocking_switch
+        state: "{{ is_state('binary_sensor.adblocker_blocking_active', 'on') }}"
+        turn_on:
+          - action: rest_command.adblocker_resume
+          - action: homeassistant.update_entity
+            target:
+              entity_id: binary_sensor.adblocker_blocking_active
+        turn_off:
+          - action: rest_command.adblocker_pause
+            data:
+              seconds: 0
+          - action: homeassistant.update_entity
+            target:
+              entity_id: binary_sensor.adblocker_blocking_active

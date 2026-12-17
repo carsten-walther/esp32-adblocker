@@ -1,6 +1,6 @@
-// Acme DNS Shield — DNS sinkhole + web dashboard for the ESP32 (no PSRAM).
+// Adblocker Shield — DNS sinkhole + web dashboard for the ESP32 (no PSRAM).
 // Blocklist = sorted 40-bit FNV-1a hashes in flash, binary-searched.
-// Dashboard at http://acme-dns.local : per-client stats, system info,
+// Dashboard at http://adblocker.local : per-client stats, system info,
 // ban clients, add custom block domains. All control state persisted to flash.
 
 #include <Arduino.h>
@@ -25,8 +25,9 @@
 
 // ---- config ----
 #ifndef BRAND_NAME
-#define BRAND_NAME "Acme DNS Shield"   // product name; set via build_flags in platformio.ini
+#define BRAND_NAME "Adblocker"   // product name; set via build_flags in platformio.ini
 #endif
+#include "oled.h"           // optional status display, compiled only with -DOLED_ENABLED
 #ifndef UPSTREAM_IP
 #define UPSTREAM_IP 9, 9, 9, 9                    // Quad9
 #endif
@@ -777,14 +778,14 @@ static void handleLog() {
 // and browsers auto-attach cached Basic Auth credentials to *any* request to an
 // already-authenticated origin — including one triggered by a completely
 // unrelated page the victim's browser visits later (e.g. <img src="http://
-// acme-dns.local/forgetwifi">). That's CSRF, and it defeats the LAN-attacker
+// adblocker.local/forgetwifi">). That's CSRF, and it defeats the LAN-attacker
 // threat model entirely: the attacker doesn't need network access, just to get
 // the victim's browser to fire one request. A custom header can't be attached
 // by a plain <img>/<form> CSRF vector (only same-origin fetch() can set it, and
 // that's exactly what the dashboard's own JS does), so requiring one blocks the
 // drive-by case without needing TLS, cookies, or a token endpoint.
 static const char* CSRF_HEADER = "X-Requested-With";
-static const char* CSRF_VALUE  = "acme-dns";
+static const char* CSRF_VALUE  = "adblocker";
 // With the public placeholder WEB_PASS every write/OTA endpoint stays locked: anyone who read
 // the repo's example file would otherwise be able to log in.
 static bool webCredsDefault() { return strcmp(WEB_PASS, "CHANGE_ME_WEB_PASSWORD") == 0; }
@@ -1024,33 +1025,48 @@ static bool connectWiFi() {
   return WiFi.status() == WL_CONNECTED;
 }
 
+// Setup portal texts. The pages are written in English and carry that as their fallback; this
+// small script swaps in German when the browser language is German. Elements: data-i18n = text,
+// data-ph = placeholder. The captive-portal browsers on phones run it fine, and without JS the
+// English page is still complete.
+static const char PORTAL_I18N[] =
+  "<script>(function(){if((navigator.language||'').slice(0,2)!='de')return;"
+  "var D={h:'WLAN-Einrichtung',intro:'W\u00e4hle dein Netzwerk und gib das Passwort ein. Das Ger\u00e4t startet neu und verbindet sich damit.',"
+  "pick:'-- Netzwerk w\u00e4hlen --',typed:'oder WLAN-Namen eingeben',pw:'Passwort',go:'Verbinden',"
+  "saved:'Gespeichert. Starte neu und verbinde mich mit',"
+  "back:'Verbinde dein Handy wieder mit deinem normalen WLAN. Danach erreichst du das Ger\u00e4t unter'};"
+  "document.documentElement.lang='de';document.title=document.title.replace(/ setup$/,' Einrichtung');"
+  "[].forEach.call(document.querySelectorAll('[data-i18n]'),function(e){e.textContent=D[e.getAttribute('data-i18n')]});"
+  "[].forEach.call(document.querySelectorAll('[data-ph]'),function(e){e.placeholder=D[e.getAttribute('data-ph')]});"
+  "})()</script>";
+
 static void handlePortalRoot() {
   String html =
     "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
     "<title>" BRAND_NAME " setup</title>"
     "<body style='font:16px system-ui,sans-serif;max-width:420px;margin:36px auto;padding:0 16px;background:#0d1117;color:#c9d1d9'>"
-    "<h2>&#128737; " BRAND_NAME " &mdash; WiFi setup</h2>"
-    "<p style='color:#8b949e'>Pick your network and enter its password. The device restarts and joins it.</p>"
+    "<h2>" BRAND_NAME "<br><span data-i18n=h style='font-size:.75em;font-weight:400;color:#8b949e'>WiFi setup</span></h2>"
+    "<p style='color:#8b949e' data-i18n=intro>Pick your network and enter its password. The device restarts and joins it.</p>"
     "<form method=POST action=/wifisave>"
     // A real <select> is usable on every phone; the datalist this used to be
     // renders an affordance in several in-app browsers but no list, so picking
     // a network looked impossible. Typing the name still covers hidden APs.
     "<select name=s style='width:100%;box-sizing:border-box;padding:11px;margin:6px 0;border-radius:6px;border:1px solid #30363d;background:#161b22;color:#c9d1d9'>" + portalOpts + "</select>"
-    "<input name=s2 placeholder='or type the WiFi name' style='width:100%;box-sizing:border-box;padding:11px;margin:6px 0;border-radius:6px;border:1px solid #30363d;background:#161b22;color:#c9d1d9'>"
-    "<input name=p type=password placeholder='Password' style='width:100%;box-sizing:border-box;padding:11px;margin:6px 0;border-radius:6px;border:1px solid #30363d;background:#161b22;color:#c9d1d9'>"
-    "<button style='width:100%;padding:12px;margin-top:8px;border-radius:6px;border:0;background:#3fb950;color:#000;font-weight:600;cursor:pointer'>Connect</button>"
-    "</form></body>";
+    "<input name=s2 placeholder='or type the WiFi name' data-ph=typed style='width:100%;box-sizing:border-box;padding:11px;margin:6px 0;border-radius:6px;border:1px solid #30363d;background:#161b22;color:#c9d1d9'>"
+    "<input name=p type=password placeholder='Password' data-ph=pw style='width:100%;box-sizing:border-box;padding:11px;margin:6px 0;border-radius:6px;border:1px solid #30363d;background:#161b22;color:#c9d1d9'>"
+    "<button style='width:100%;padding:12px;margin-top:8px;border-radius:6px;border:0;background:#3fb950;color:#000;font-weight:600;cursor:pointer' data-i18n=go>Connect</button>"
+    "</form>" + String(PORTAL_I18N) + "</body>";
   web.send(200, "text/html", html);
 }
 static void handleWifiSave() {
   String ss = web.arg("s2"); ss.trim();          // typed name wins
   if (!ss.length()) ss = web.arg("s");           // ...otherwise the picked one
   String pw = web.arg("p");
-  if (!ss.length()) { web.send(400, "text/plain", "missing WiFi name"); return; }
+  if (!ss.length()) { web.send(400, "text/plain", "missing WiFi name / WLAN-Name fehlt"); return; }
   prefs.begin("wifi", false); prefs.putString("ssid", ss); prefs.putString("pass", pw); prefs.end();
   web.send(200, "text/html", "<!doctype html><meta charset=utf-8><body style='font:16px system-ui;text-align:center;margin-top:60px'>"
-                             "&#9989; Saved. Restarting and joining <b>" + htmlEscape(ss) + "</b>&hellip;<br><br>"
-                             "Reconnect your phone to your normal WiFi, then find the box at <b>acme-dns.local</b>.</body>");
+                             "<span data-i18n=saved>Saved. Restarting and joining</span> <b>" + htmlEscape(ss) + "</b>&hellip;<br><br>"
+                             "<span data-i18n=back>Reconnect your phone to your normal WiFi, then find the box at</span> <b>adblocker.local</b>." + String(PORTAL_I18N) + "</body>");
   delay(900); ESP.restart();
 }
 // Never returns — blocks in the portal loop until creds are saved (then reboots).
@@ -1067,13 +1083,13 @@ static void startConfigPortal() {
     n = WiFi.scanNetworks();
     Serial.printf("[setup] scan %d/3: %d networks\n", attempt, n);
   }
-  portalOpts = "<option value=''>-- pick your network --</option>";
+  portalOpts = "<option value='' data-i18n=pick>-- pick your network --</option>";
   for (int i = 0; i < n && i < 15; i++) {
     const String s = WiFi.SSID(i);
     portalOpts += "<option value='" + htmlEscape(s) + "'>" + htmlEscape(s) + "</option>";
   }
   uint8_t mac[6]; WiFi.macAddress(mac);
-  char ap[24]; snprintf(ap, sizeof(ap), "Acme-DNS-%02X%02X", mac[4], mac[5]);
+  char ap[24]; snprintf(ap, sizeof(ap), "Adblocker-%02X%02X", mac[4], mac[5]);
   WiFi.mode(WIFI_AP); WiFi.softAP(ap);
   WiFi.setTxPower(WIFI_POWER_8_5dBm);          // the phone is right next to it
   IPAddress apIP = WiFi.softAPIP();
@@ -1116,12 +1132,15 @@ static void dnsTask(void*) {
 void setup() {
   stateMtx = xSemaphoreCreateRecursiveMutex();
   Serial.begin(115200); delay(300);
-  Serial.println("\n[acme-dns] booting");
+  Serial.println("\n[adblocker] booting");
   if (LED_BLOCKED_PIN >= 0) { pinMode(LED_BLOCKED_PIN, OUTPUT); digitalWrite(LED_BLOCKED_PIN, LOW); }
   if (LED_ALLOWED_PIN >= 0) { pinMode(LED_ALLOWED_PIN, OUTPUT); digitalWrite(LED_ALLOWED_PIN, LOW); }
   // LED self-test at power-on: red, then green, so wiring and colours can be checked by eye.
   if (LED_BLOCKED_PIN >= 0) { digitalWrite(LED_BLOCKED_PIN, HIGH); delay(250); digitalWrite(LED_BLOCKED_PIN, LOW); }
   if (LED_ALLOWED_PIN >= 0) { digitalWrite(LED_ALLOWED_PIN, HIGH); delay(250); digitalWrite(LED_ALLOWED_PIN, LOW); }
+#ifdef OLED_ENABLED
+  oledInit();
+#endif
   if (!LittleFS.begin(true)) Serial.println("LittleFS FAILED");
   openBlocklist();
   if (numHashes) Serial.printf("blocklist: %u domains\n", numHashes);
@@ -1140,7 +1159,7 @@ void setup() {
   Serial.printf("WiFi up: %s\n", WiFi.localIP().toString().c_str());
   upstreamApply();                              // DHCP is up now (matters for "router" mode)
   Serial.printf("upstream DNS: %s (%s)\n", upstreamDns.toString().c_str(), upstreamSource);
-  if (MDNS.begin("acme-dns")) { MDNS.addService("http", "tcp", 80); Serial.println("dashboard: http://acme-dns.local"); }
+  if (MDNS.begin("adblocker")) { MDNS.addService("http", "tcp", 80); Serial.println("dashboard: http://adblocker.local"); }
 
   if (strcmp(WEB_PASS, "CHANGE_ME_WEB_PASSWORD") == 0 || strcmp(OTA_PASS, "CHANGE_ME_OTA_PASSWORD") == 0)
     Serial.println("[WARN] secrets.h still has placeholder WEB_PASS/OTA_PASS — those are public "
@@ -1216,7 +1235,7 @@ void setup() {
     web.send(200, "text/plain", upstreamDns.toString());
   });
   web.begin();
-  ArduinoOTA.setHostname("acme-dns");   // pio run -t upload --upload-port acme-dns.local
+  ArduinoOTA.setHostname("adblocker");   // pio run -t upload --upload-port adblocker.local
   ArduinoOTA.setPassword(OTA_PASS);      // network OTA was unauthenticated upstream
   ArduinoOTA.onStart([]() { wdtFeed(); });
   ArduinoOTA.onProgress([](unsigned int, unsigned int) { wdtFeed(); });   // handle() blocks for the whole transfer
@@ -1256,5 +1275,25 @@ void loop() {
     if (lastCheckMs == 0) lastCheckMs = now;   // skip an immediate fetch on boot
     else if (now - lastCheckMs >= updateIntervalH * 3600000UL) { lastCheckMs = now; fetchBlocklist(updateUrl); }
   }
+#ifdef OLED_ENABLED
+  {
+#if OLED_TIMEOUT_S > 0
+    if (digitalRead(OLED_WAKE_PIN) == LOW) oledWake();   // BOOT button wakes the display
+#endif
+    static uint32_t oledLast = 0;
+    if (now - oledLast >= 1000) {
+      oledLast = now;
+      OledData d;
+      { Lock l;
+        d.blocked = totalBlocked; d.allowed = totalAllowed; d.domains = numHashes;
+        d.blockingOn = blockingOn;
+        d.resumeInS = (!blockingOn && resumeAt) ? (resumeAt - now) / 1000 : 0;
+      }
+      d.wifiOk = WiFi.status() == WL_CONNECTED;
+      d.ip = (uint32_t)WiFi.localIP(); d.rssi = WiFi.RSSI(); d.upS = (uint32_t)(uptimeMs() / 1000);
+      oledUpdate(d);
+    }
+  }
+#endif
   delay(1);
 }

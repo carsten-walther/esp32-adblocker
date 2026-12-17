@@ -14,52 +14,48 @@
     <symbol id=i-pause viewBox="0 0 24 24"><rect x=7 y=5 width=3.5 height=14 rx=1 /><rect x=13.5 y=5 width=3.5 height=14 rx=1 /></symbol>
     <symbol id=i-alert viewBox="0 0 24 24"><path d="M12 4l9 16H3z"/><path d="M12 10v4"/><path d="M12 17.5v.01"/></symbol>
 </svg>
+<!-- Texts: data-i18n = plain text, data-i18n-html = text with markup, data-i18n-ph = placeholder.
+     The dictionary (English + German) is in app.js; dynamic texts go through tr() there. -->
 <header>
     <div class=wrap>
         <h1>%BRAND% <span id=host></span></h1>
         <nav id=nav>
-            <button data-t=ov>Overview</button>
-            <button data-t=lg>Log</button>
-            <button data-t=bl>Blocklist</button>
-            <button data-t=nw>Network</button>
-            <button data-t=sy>System</button>
+            <button data-t=ov data-i18n=nav.ov></button>
+            <button data-t=lg data-i18n=nav.lg></button>
+            <button data-t=bl data-i18n=nav.bl></button>
+            <button data-t=nw data-i18n=nav.nw></button>
+            <button data-t=sy data-i18n=nav.sy></button>
+            <button id=langbtn class=lang title="Language / Sprache"></button>
         </nav>
     </div>
 </header>
 <div class=wrap>
-    <div id=credwarn class=alert style=display:none><svg class=ic><use href=#i-alert></use></svg> <b>Default credentials in use.</b> WEB_PASS/OTA_PASS in <code>secrets.h</code>
-        are still the placeholder values — anyone can read them in the public repo. While WEB_PASS is a placeholder,
-        every change from this dashboard is locked (403). Set real values and reflash.
-    </div>
-    <div id=blwarn class=alert style=display:none><svg class=ic><use href=#i-alert></use></svg> <b>Blocklist not readable.</b> The stored list is in an unsupported
-        (old 5-byte) format, so nothing is blocked and all lookups are forwarded. Build a new <code>blocklist.bin</code>
-        with <code>tools/build_blocklist.py</code> and upload it under <i>Blocklist</i>, or let the remote auto-update
-        fetch a v2 list.
-    </div>
+    <div id=credwarn class=alert style=display:none><svg class=ic><use href=#i-alert></use></svg> <span data-i18n-html=credwarn></span></div>
+    <div id=blwarn class=alert style=display:none><svg class=ic><use href=#i-alert></use></svg> <span data-i18n-html=blwarn></span></div>
 
     <!-- Overview: status first, then what happened, then who -->
     <section id=ov>
         <div id=blockbar>
-            <span id=blockdot style=font-size:22px></span><b id=blockstate style=flex:1 data-on=1>Blocking active</b>
+            <span id=blockdot style=font-size:22px></span><b id=blockstate style=flex:1 data-on=1></b>
             <select id=pausedur>
                 <option value=30>30 s</option>
                 <option value=300 selected>5 min</option>
                 <option value=1800>30 min</option>
-                <option value=0>until I re-enable</option>
+                <option value=0 data-i18n=pauseUntil></option>
             </select>
-            <button id=pausebtn onclick=togglePause()>Pause</button>
+            <button id=pausebtn onclick=togglePause()></button>
         </div>
         <div class=cards id=kpi></div>
         <div class=panel>
-            <h2>Clients</h2>
+            <h2 data-i18n=h.clients></h2>
             <div class=tw>
                 <table id=ct>
                     <thead>
                     <tr>
-                        <th>Client</th>
+                        <th data-i18n=th.client></th>
                         <th>MAC</th>
-                        <th>Blocked</th>
-                        <th>Allowed</th>
+                        <th data-i18n=th.blocked></th>
+                        <th data-i18n=th.allowed></th>
                         <th></th>
                     </tr>
                     </thead>
@@ -72,31 +68,28 @@
     <!-- Log: switch on/off, then read -->
     <section id=lg>
         <div class=panel>
-            <h2>Recording</h2>
+            <h2 data-i18n=h.recording></h2>
             <div class=row>
-                <button id=lgbtn class=primary onclick=lgToggle()>Enable logging</button>
-                <button onclick=lgClear()>Clear</button>
+                <button id=lgbtn class=primary onclick=lgToggle()></button>
+                <button onclick=lgClear() data-i18n=clear></button>
                 <span id=lgmsg class=msg></span></div>
-            <p class=hint>Shows the last 256 queries with client IP, domain and result. It is kept in RAM only: wiped
-                when logging is switched off or the device restarts, never written to flash. Logging is off after every
-                restart. This is personal data &mdash; switch it on only where you are allowed to. Domains appear
-                lowercase and without <code>www.</code>.</p>
+            <p class=hint data-i18n-html=lgHint></p>
         </div>
         <div class=panel>
-            <h2>Queries</h2>
+            <h2 data-i18n=h.queries></h2>
             <div class=row><select id=lgf onchange=lgRender()>
-                <option value=all>All</option>
-                <option value=blocked>Blocked</option>
-                <option value=allowed>Allowed</option>
-            </select><input id=lgq class=grow placeholder="filter by domain or client IP" oninput=lgRender()></div>
+                <option value=all data-i18n=f.all></option>
+                <option value=blocked data-i18n=f.blocked></option>
+                <option value=allowed data-i18n=f.allowed></option>
+            </select><input id=lgq class=grow data-i18n-ph=lgq.ph oninput=lgRender()></div>
             <div class=tw>
                 <table id=lgt>
                     <thead>
                     <tr>
-                        <th>Time</th>
-                        <th>Client</th>
-                        <th>Domain</th>
-                        <th>Result</th>
+                        <th data-i18n=th.time></th>
+                        <th data-i18n=th.client></th>
+                        <th data-i18n=th.domain></th>
+                        <th data-i18n=th.result></th>
                     </tr>
                     </thead>
                     <tbody></tbody>
@@ -108,11 +101,11 @@
     <!-- Blocklist: daily use first (own domains), then keeping the list current -->
     <section id=bl>
         <div class=panel>
-            <h2>Custom blocked domains</h2>
+            <h2 data-i18n=h.custom></h2>
             <form class=row onsubmit="addDom();return false"><input id=dom class=grow placeholder="ads.example.com">
-                <button class=primary>Block domain</button>
+                <button class=primary data-i18n=blockDomain></button>
             </form>
-            <p class=hint>A blocked domain also blocks its subdomains.</p>
+            <p class=hint data-i18n=customHint></p>
             <div class=tw>
                 <table id=cl>
                     <tbody></tbody>
@@ -120,95 +113,78 @@
             </div>
         </div>
         <div class=panel>
-            <h2>Automatic update</h2>
+            <h2 data-i18n=h.autoupd></h2>
             <form class=row onsubmit="saveUpd();return false"><label for=uurl>URL</label><input id=uurl class=grow placeholder="https://host/blocklist.bin">
-                <label for=uiv style=min-width:0>every</label><input id=uiv type=number min=1 max=720 value=24 class=num><span class=msg>h</span>
-                <button class=primary>Save</button>
-                <button type=button onclick=fetchNow()>Fetch now</button>
+                <label for=uiv style=min-width:0 data-i18n=every></label><input id=uiv type=number min=1 max=720 value=24 class=num><span class=msg>h</span>
+                <button class=primary data-i18n=save></button>
+                <button type=button onclick=fetchNow() data-i18n=fetchNow></button>
             </form>
-            <p class=hint>The device pulls a prebuilt <code>blocklist.bin</code> on that schedule. Last result: <span
-                    id=ustat>&mdash;</span></p>
-            <p class=hint>The download is not authenticated: HTTPS certificates are not verified and plain HTTP is
-                accepted, so anyone on the network path could swap the list. Use it only on a network you trust.</p>
+            <p class=hint><span data-i18n-html=autoHint></span> <span id=ustat>&mdash;</span></p>
+            <p class=hint data-i18n=autoWarn></p>
         </div>
         <div class=panel>
-            <h2>Manual upload</h2>
+            <h2 data-i18n=h.upload></h2>
             <form class=row id=upf><input type=file id=blf accept=.bin class=grow>
-                <button class=primary>Upload blocklist</button>
+                <button class=primary data-i18n=uploadBtn></button>
                 <span id=upmsg class=msg></span></form>
-            <p class=hint>Build <code>blocklist.bin</code> with <code>tools/build_blocklist.py</code>, then upload it
-                here &mdash; no USB needed.</p>
+            <p class=hint data-i18n-html=uploadHint></p>
         </div>
     </section>
 
     <!-- Network: how lookups are answered, then how clients find this box -->
     <section id=nw>
         <div class=panel>
-            <h2>Upstream DNS</h2>
-            <form class=row onsubmit="saveDns();return false"><label for=dnsip>Primary</label><input id=dnsip placeholder="9.9.9.9">
-                <button class=primary>Save</button>
+            <h2 data-i18n=h.upstream></h2>
+            <form class=row onsubmit="saveDns();return false"><label for=dnsip data-i18n=primary></label><input id=dnsip placeholder="9.9.9.9">
+                <button class=primary data-i18n=save></button>
                 <span id=dnsmsg class=msg></span></form>
             <div class=row>
-                <label>Presets</label>
+                <label data-i18n=presets></label>
                 <button type=button onclick="presetDns('1.1.1.1')">Cloudflare</button>
                 <button type=button onclick="presetDns('94.140.14.14')">AdGuard</button>
-                <button type=button onclick="dnsMode('router')">Router's DNS</button>
-                <button type=button onclick="dnsMode('reset')">Default (Quad9)</button>
+                <button type=button onclick="dnsMode('router')" data-i18n=routerDns></button>
+                <button type=button onclick="dnsMode('reset')" data-i18n=defaultDns></button>
             </div>
-            <form class=row onsubmit="saveDns2();return false"><label for=dnsip2>Secondary</label><input id=dnsip2 placeholder="optional, e.g. 1.1.1.1">
-                <button class=primary>Save</button>
+            <form class=row onsubmit="saveDns2();return false"><label for=dnsip2 data-i18n=secondary></label><input id=dnsip2 data-i18n-ph=dns2.ph>
+                <button class=primary data-i18n=save></button>
             </form>
-            <p class=hint>Allowed lookups are forwarded to the primary. If it doesn't answer within 0.8 s the secondary
-                is asked too; an empty secondary field removes it. Keep the default if this box is the <i>backup</i>
-                for a Pi-hole/AdGuard your router hands out &mdash; forwarding there fails exactly when the backup is
-                needed.</p>
+            <p class=hint data-i18n-html=upstreamHint></p>
         </div>
         <div class=panel>
-            <h2>Resolver health</h2>
+            <h2 data-i18n=h.health></h2>
             <div class=cards id=hlth></div>
         </div>
         <div class=panel>
-            <h2>Use this device as DNS</h2>
-            <div class=row><label>Address</label><code id=myip>&mdash;</code></div>
-            <p class=hint>Enter this address as the DNS server in your router's DHCP settings, then reconnect your
-                devices or renew their leases so they pick it up. Keep a public resolver (e.g. <code>9.9.9.9</code>) as
-                the second DNS entry if your router has one: if this device is off or restarting, name resolution then
-                keeps working, just without blocking. The menu names differ between routers. If your router also
-                announces an IPv6 DNS server, devices may use that one and bypass the blocker.</p>
+            <h2 data-i18n=h.useAsDns></h2>
+            <div class=row><label data-i18n=address></label><code id=myip>&mdash;</code></div>
+            <p class=hint data-i18n-html=useAsDnsHint></p>
         </div>
     </section>
 
     <!-- System: status, updates, then actions that interrupt service -->
     <section id=sy>
         <div class=panel>
-            <h2>Device</h2>
+            <h2 data-i18n=h.device></h2>
             <div class=cards id=dev></div>
         </div>
         <div class=panel>
-            <h2>Firmware update</h2>
+            <h2 data-i18n=h.firmware></h2>
             <form class=row id=fwf><input type=file id=fwb accept=.bin class=grow>
-                <button class=primary>Flash firmware</button>
+                <button class=primary data-i18n=flashBtn></button>
                 <span id=fwmsg class=msg></span></form>
-            <p class=hint>Upload <code>.pio/build/&lt;env&gt;/firmware.bin</code> (<code>esp32dev</code>) &mdash; the
-                device verifies it and reboots into it.</p>
+            <p class=hint data-i18n-html=firmwareHint></p>
         </div>
         <div class=panel>
-            <h2>Maintenance</h2>
+            <h2 data-i18n=h.maint></h2>
             <div class=row>
-                <button onclick="if(confirm('Restart the device? DNS is unavailable for a few seconds.'))restartDev()">
-                    Restart
-                </button>
+                <button onclick="if(confirm(tr('cfmRestart')))restartDev()" data-i18n=restart></button>
                 <span id=rsmsg class=msg></span>
             </div>
-            <p class=hint>Reboots the device; DNS is unavailable for a few seconds and the dashboard has to be reloaded
-                afterwards. Settings and the blocklist are kept, the query log and the counters are reset.</p>
+            <p class=hint data-i18n=restartHint></p>
             <div class=row>
-                <button class=danger
-                        onclick="if(confirm('Forget saved WiFi and reboot into the setup portal?'))forgetWifi()">Forget
-                    WiFi
-                </button>
+                <button class=danger onclick="if(confirm(tr('cfmForget')))forgetWifi()" data-i18n=forgetBtn></button>
             </div>
-            <p class=hint>Reboots into the setup access point so the device can join another network.</p>
+            <p class=hint data-i18n=forgetHint></p>
         </div>
     </section>
 </div>
